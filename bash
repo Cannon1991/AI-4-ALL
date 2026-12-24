@@ -5,3 +5,5 @@ export WHATSAPP_APP_SECRET="super_secret_meta_app_key"
 export WHATSAPP_ACCESS_TOKEN="EAABsbCS1iHgBA..."
 export WHATSAPP_PHONE_NUMBER_ID="109876543210123"
 uvicorn whatsapp_router:app --reload --port 8000
+docker compose up --build -d
+curl http://localhost:8000/health

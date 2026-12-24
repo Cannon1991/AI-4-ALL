@@ -986,3 +986,246 @@ async def telco_sip_media_websocket(websocket: WebSocket, call_id: str):
                         "media": {
                             "encoding": "audio/pcmu",
                             "sample_rate": 8000,
+import re
+import hmac
+import json
+import hashlib
+import pytest
+from fastapi.testclient import TestClient
+
+import whatsapp_router
+from whatsapp_router import app, USER_SESSIONS, PENDING_ACTIONS
+
+client = TestClient(app)
+
+# ==============================================================================
+# TEST HELPERS & FIXTURES
+# ==============================================================================
+
+def build_whatsapp_webhook_payload(
+    msisdn: str,
+    msg_type: str = "text",
+    text_body: str = "",
+    button_id: str = "",
+    button_title: str = "",
+) -> dict:
+    """Constructs a Meta WhatsApp Business Cloud API webhook event payload."""
+    message: dict = {"from": msisdn, "type": msg_type}
+
+    if msg_type == "text":
+        message["text"] = {"body": text_body}
+    elif msg_type == "interactive":
+        message["interactive"] = {
+            "type": "button_reply",
+            "button_reply": {"id": button_id, "title": button_title},
+        }
+    elif msg_type == "audio":
+        message["audio"] = {"id": "media_voice_note_99812"}
+
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "1000000001",
+                "changes": [{"value": {"messages": [message]}}],
+            }
+        ],
+    }
+
+@pytest.fixture(autouse=True)
+def reset_state_and_capture_outbound(monkeypatch):
+    """
+    Clears in-memory session/action state before every test and intercepts
+    outbound WhatsApp Graph API payloads for assertions.
+    """
+    USER_SESSIONS.clear()
+    PENDING_ACTIONS.clear()
+    sent_messages = []
+
+    async def mock_send_payload(payload: dict):
+        sent_messages.append(payload)
+        return {"status": "mocked_ok", "payload": payload}
+
+    monkeypatch.setattr(whatsapp_router.WhatsAppClient, "send_payload", mock_send_payload)
+    return sent_messages
+
+# ==============================================================================
+# 1. FULL END-TO-END HAPPY PATH: INTENT -> BUTTON -> NIN -> OTP -> PDF DELIVERY
+# ==============================================================================
+
+def test_full_whatsapp_nrc_ticket_nin_otp_pdf_flow(reset_state_and_capture_outbound):
+    sent = reset_state_and_capture_outbound
+    msisdn = "2348030000000"
+
+    # STEP 1: Citizen sends Pidgin request to book an NRC train ticket
+    res1 = client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", "Abeg book train go Ibadan"),
+    )
+    assert res1.status_code == 200
+    assert len(sent) == 1
+    assert sent[-1]["type"] == "interactive"
+    assert sent[-1]["interactive"]["header"]["text"] == "NRC Train Seat Hold"
+
+    # Extract dynamic approve button ID (e.g., "approve_act_nrc_xxxxxx")
+    buttons = sent[-1]["interactive"]["action"]["buttons"]
+    approve_btn_id = buttons[0]["reply"]["id"]
+    assert approve_btn_id.startswith("approve_act_nrc_")
+
+    # STEP 2: Citizen taps "Approve & Book" button -> Trigger NIN prompt
+    res2 = client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(
+            msisdn,
+            msg_type="interactive",
+            button_id=approve_btn_id,
+            button_title="Approve & Book",
+        ),
+    )
+    assert res2.status_code == 200
+    assert "11-digit NIN" in sent[-1]["text"]["body"]
+    assert USER_SESSIONS[msisdn]["stage"] == "AWAITING_NIN"
+
+    # STEP 3: Citizen replies with valid 11-digit NIN -> Dispatches 6-digit Telco OTP
+    res3 = client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", "12345678901"),
+    )
+    assert res3.status_code == 200
+    otp_prompt_text = sent[-1]["text"]["body"]
+    assert "Amina Yusuf" in otp_prompt_text
+    assert USER_SESSIONS[msisdn]["stage"] == "AWAITING_OTP"
+
+    # Extract the 6-digit OTP generated for the session
+    otp_match = re.search(r"Sandbox OTP: (\d{6})", otp_prompt_text)
+    assert otp_match is not None
+    otp_code = otp_match.group(1)
+
+    # STEP 4: Citizen replies with the 6-digit OTP -> Issues PNR & Signed PDF Boarding Pass
+    res4 = client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", otp_code),
+    )
+    assert res4.status_code == 200
+    assert USER_SESSIONS[msisdn]["kyc_verified"] is True
+    assert USER_SESSIONS[msisdn]["stage"] == "IDLE"
+
+    # Expect 2 outbound messages: Confirmation text + Signed PDF Document
+    assert len(sent) == 5
+    confirmation_msg = sent[-2]
+    pdf_msg = sent[-1]
+
+    assert confirmation_msg["type"] == "text"
+    assert "NRC E-Ticket Confirmed!" in confirmation_msg["text"]["body"]
+
+    assert pdf_msg["type"] == "document"
+    assert pdf_msg["document"]["filename"].endswith("_Boarding_Pass.pdf")
+    assert pdf_msg["document"]["link"].startswith("https://naijaassist.gov.ng")
+
+# ==============================================================================
+# 2. CIVIC CERTIFICATE PDF DELIVERY VIA VOICE NOTE INPUT
+# ==============================================================================
+
+def test_civic_certificate_pdf_delivery_flow(reset_state_and_capture_outbound):
+    sent = reset_state_and_capture_outbound
+    msisdn = "2348021112222"
+
+    # Request birth certificate
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", "I need my NPC birth certificate"),
+    )
+    approve_btn_id = sent[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+
+    # Tap Verify & Download
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(
+            msisdn, "interactive", button_id=approve_btn_id, button_title="Verify & Download"
+        ),
+    )
+
+    # Submit Chinedu Okafor's NIN
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", "98765432109"),
+    )
+    otp_code = re.search(r"Sandbox OTP: (\d{6})", sent[-1]["text"]["body"]).group(1)
+
+    # Submit OTP and verify signed NPC PDF document delivery
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "text", otp_code),
+    )
+    pdf_msg = sent[-1]
+    assert pdf_msg["type"] == "document"
+    assert pdf_msg["document"]["filename"] == "NPC_Birth_Attestation_Verified.pdf"
+    assert "Chinedu Okafor" in pdf_msg["document"]["caption"]
+
+# ==============================================================================
+# 3. SECURITY & EDGE-CASE TESTS (Invalid NIN, Wrong OTP, Cancellation, HMAC)
+# ==============================================================================
+
+def test_rejects_malformed_nin_and_wrong_otp(reset_state_and_capture_outbound):
+    sent = reset_state_and_capture_outbound
+    msisdn = "2348050000000"
+
+    client.post("/webhooks/whatsapp", json=build_whatsapp_webhook_payload(msisdn, "text", "check welfare grant"))
+    approve_btn = sent[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "interactive", button_id=approve_btn, button_title="Check"),
+    )
+
+    # 1. Malformed NIN (too short)
+    client.post("/webhooks/whatsapp", json=build_whatsapp_webhook_payload(msisdn, "text", "12345"))
+    assert "Invalid format" in sent[-1]["text"]["body"]
+    assert USER_SESSIONS[msisdn]["stage"] == "AWAITING_NIN"
+
+    # 2. Valid NIN format -> advances to OTP
+    client.post("/webhooks/whatsapp", json=build_whatsapp_webhook_payload(msisdn, "text", "12345678901"))
+    assert USER_SESSIONS[msisdn]["stage"] == "AWAITING_OTP"
+
+    # 3. Wrong 6-digit OTP -> stays locked
+    client.post("/webhooks/whatsapp", json=build_whatsapp_webhook_payload(msisdn, "text", "000000"))
+    assert "Incorrect OTP" in sent[-1]["text"]["body"]
+    assert USER_SESSIONS[msisdn]["kyc_verified"] is False
+
+def test_user_cancels_pending_action(reset_state_and_capture_outbound):
+    sent = reset_state_and_capture_outbound
+    msisdn = "2348091234567"
+
+    client.post("/webhooks/whatsapp", json=build_whatsapp_webhook_payload(msisdn, "text", "book train"))
+    cancel_btn = sent[-1]["interactive"]["action"]["buttons"][1]["reply"]["id"]
+    assert cancel_btn.startswith("cancel_")
+
+    client.post(
+        "/webhooks/whatsapp",
+        json=build_whatsapp_webhook_payload(msisdn, "interactive", button_id=cancel_btn, button_title="Cancel"),
+    )
+    assert "Action cancelled" in sent[-1]["text"]["body"]
+    assert len(PENDING_ACTIONS) == 0
+
+def test_meta_hmac_sha256_signature_verification(monkeypatch):
+    secret = "test_sovereign_meta_secret"
+    monkeypatch.setattr(whatsapp_router, "WHATSAPP_APP_SECRET", secret)
+
+    payload = build_whatsapp_webhook_payload("2348030000000", "text", "Menu")
+    raw_bytes = json.dumps(payload).encode("utf-8")
+
+    # 1. Invalid signature must return HTTP 401
+    bad_res = client.post(
+        "/webhooks/whatsapp",
+        content=raw_bytes,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=deadbeef"},
+    )
+    assert bad_res.status_code == 401
+
+    # 2. Valid HMAC-SHA256 signature must return HTTP 200
+    valid_sig = "sha256=" + hmac.new(secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+    good_res = client.post(
+        "/webhooks/whatsapp",
+        content=raw_bytes,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": valid_sig},
+    )
+    assert good_res.status_code == 200

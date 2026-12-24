@@ -755,3 +755,234 @@ async def approve_action(req: ApproveIn):
         "action": action["summary"],
         "persisted_in": "PostgreSQL (citizen_action_audit)",
     }
+import os
+import json
+import uuid
+import base64
+import asyncio
+import logging
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Dict, Any, Optional, List
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
+from pydantic import BaseModel, Field
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("naijaassist.voice")
+
+app = FastAPI(title="NaijaAssist Telco SIP/WebSocket Voice Concierge", version="1.0.0")
+
+# In-memory store for prototype (backed by Redis AOF in the Docker Compose stack)
+ACTIVE_CALLS: Dict[str, Dict[str, Any]] = {}
+
+# ==============================================================================
+# 1. DOMAIN MODELS
+# ==============================================================================
+
+class TelcoCarrier(str, Enum):
+    MTN = "mtn"
+    AIRTEL = "airtel"
+    GLO = "glo"
+
+class OutboundBookingRequest(BaseModel):
+    citizen_msisdn: str = Field(..., example="+2348030000000")
+    citizen_name: str = Field(..., example="Amina Yusuf")
+    carrier: TelcoCarrier = Field(default=TelcoCarrier.MTN)
+    venue_name: str = Field(..., example="Lagoon Hospital Ikeja")
+    venue_phone: str = Field(..., example="+2348021112222")
+    booking_category: str = Field(..., example="CLINIC_APPOINTMENT")  # or RESTAURANT_RESERVATION
+    objective: str = Field(
+        ...,
+        example="Book a general outpatient consultation for Amina Yusuf tomorrow at 10:00 AM.",
+    )
+    language: str = Field(default="en-NG", example="en-NG")  # en-NG | pcm | ha | yo | ig
+    max_duration_sec: int = Field(default=180, le=300)
+
+# ==============================================================================
+# 2. SOVEREIGN SPEECH & DIALOGUE ADAPTERS (N-ATLAS ASR + Nigerian TTS + LLM)
+# ==============================================================================
+
+class SovereignSpeechEngine:
+    """
+    Wraps Galaxy Backbone-hosted N-ATLAS ASR (8kHz PCMU -> Text)
+    and Nigerian-accented Neural TTS (Text -> 8kHz PCMU base64 frames).
+    """
+
+    @staticmethod
+    async def transcribe_pcmu_chunk(audio_bytes: bytes, language: str) -> str:
+        # In production: stream G.711 mu-law frames to local Whisper/N-ATLAS gRPC server
+        await asyncio.sleep(0.05)
+        return "Good morning, Lagoon Hospital reception. How may I help you?"
+
+    @staticmethod
+    async def synthesize_pcmu_speech(text: str, language: str) -> bytes:
+        # In production: call local Nigerian-accented TTS engine returning 8kHz mu-law bytes
+        await asyncio.sleep(0.05)
+        return f"SYNTHESIZED_PCMU_AUDIO[{language}]: {text}".encode("utf-8")
+
+
+class ConciergeDialogueAgent:
+    """Goal-driven conversational agent for negotiating bookings with human receptionists."""
+
+    @staticmethod
+    async def generate_next_turn(call_state: Dict[str, Any], receptionist_utterance: str) -> Dict[str, Any]:
+        history = call_state["transcript"]
+        history.append({"role": "receptionist", "text": receptionist_utterance})
+        turn_count = len([m for m in history if m["role"] == "ai_concierge"])
+
+        # Turn 0: Polite disclosure & booking request
+        if turn_count == 0:
+            reply = (
+                f"Good day. I am calling from NaijaAssist, the automated digital assistant, on behalf of "
+                f"{call_state['citizen_name']}. We would like to {call_state['objective']} "
+                f"Is that time slot available?"
+            )
+            done = False
+            confirmed = False
+
+        # Turn 1: Handle availability confirmation & provide citizen contact callback
+        elif turn_count == 1:
+            if any(w in receptionist_utterance.lower() for w in ["no", "full", "booked", "unavailable"]):
+                reply = "Understood. What is the earliest available slot on that same day?"
+                done = False
+                confirmed = False
+            else:
+                reply = (
+                    f"Thank you very much. Please register the booking under {call_state['citizen_name']}, "
+                    f"phone number {call_state['citizen_msisdn']}. Have a wonderful day."
+                )
+                done = True
+                confirmed = True
+
+        # Turn 2+: Fallback wrap-up
+        else:
+            reply = (
+                f"Thank you for confirming. We have noted the appointment for {call_state['citizen_name']}. Goodbye."
+            )
+            done = True
+            confirmed = True
+
+        history.append({"role": "ai_concierge", "text": reply})
+        return {
+            "reply_text": reply,
+            "end_call": done,
+            "booking_confirmed": confirmed,
+        }
+
+# ==============================================================================
+# 3. TELCO SIP & SMS DISPATCH HELPERS
+# ==============================================================================
+
+async def dispatch_telco_sip_invite(call_id: str, call_data: Dict[str, Any]) -> None:
+    """
+    Triggers an outbound SIP INVITE via MTN, Airtel, or Glo IMS/SIP Trunk,
+    instructing the carrier Media Gateway to connect its audio stream to:
+    wss://api.naijaassist.gov.ng/v1/telco/voice/ws/{call_id}
+    """
+    logger.info(
+        f"[{call_data['carrier'].upper()} SIP TRUNK] Dialing {call_data['venue_phone']} "
+        f"(CallerID: 0700-NAIJA-AI) | Stream -> /v1/telco/voice/ws/{call_id}"
+    )
+
+async def send_post_call_sms_summary(call_data: Dict[str, Any]) -> None:
+    """Dispatches an SMS confirmation to the citizen via their telco SMSC."""
+    status_label = "CONFIRMED" if call_data.get("booking_confirmed") else "FOLLOW-UP NEEDED"
+    sms_body = (
+        f"NaijaAssist Concierge ({status_label}): Your call to {call_data['venue_name']} "
+        f"regarding '{call_data['objective']}' has completed. Ref: {call_data['call_id']}."
+    )
+    logger.info(f"[{call_data['carrier'].upper()} SMSC -> {call_data['citizen_msisdn']}] {sms_body}")
+
+# ==============================================================================
+# 4. REST & WEBSOCKET ENDPOINTS
+# ==============================================================================
+
+@app.post("/v1/telco/voice/outbound", status_code=202)
+async def initiate_outbound_concierge_call(
+    req: OutboundBookingRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Queues an outbound AI voice call via MTN, Airtel, or Glo."""
+    call_id = f"call_{req.carrier.value}_{uuid.uuid4().hex[:8]}"
+    call_record = {
+        "call_id": call_id,
+        "status": "DIALING",
+        "citizen_msisdn": req.citizen_msisdn,
+        "citizen_name": req.citizen_name,
+        "carrier": req.carrier.value,
+        "venue_name": req.venue_name,
+        "venue_phone": req.venue_phone,
+        "booking_category": req.booking_category,
+        "objective": req.objective,
+        "language": req.language,
+        "max_duration_sec": req.max_duration_sec,
+        "booking_confirmed": False,
+        "transcript": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    ACTIVE_CALLS[call_id] = call_record
+    background_tasks.add_task(dispatch_telco_sip_invite, call_id, call_record)
+
+    return {
+        "call_id": call_id,
+        "status": "DIALING",
+        "carrier": req.carrier.value,
+        "websocket_media_endpoint": f"/v1/telco/voice/ws/{call_id}",
+        "message": f"NaijaAssist Concierge is calling {req.venue_name} via {req.carrier.value.upper()}. You will receive an SMS summary once complete.",
+    }
+
+@app.get("/v1/telco/voice/calls/{call_id}")
+async def get_call_transcript_and_status(call_id: str):
+    """Retrieves the real-time status, booking outcome, and transcript of a concierge call."""
+    call = ACTIVE_CALLS.get(call_id)
+    if not call:
+        raise HTTPException(status_code=404, detail="Call ID not found")
+    return call
+
+@app.websocket("/v1/telco/voice/ws/{call_id}")
+async def telco_sip_media_websocket(websocket: WebSocket, call_id: str):
+    """
+    Full-duplex WebSocket media bridge connected to the Telco SIP Media Gateway.
+    Receives JSON-wrapped base64 G.711 PCMU audio frames and streams synthesized voice back.
+    """
+    call = ACTIVE_CALLS.get(call_id)
+    if not call:
+        await websocket.close(code=4004, reason="Unknown call_id")
+        return
+
+    await websocket.accept()
+    call["status"] = "IN_PROGRESS"
+    audio_buffer = bytearray()
+
+    try:
+        while True:
+            raw_msg = await asyncio.wait_for(
+                websocket.receive_text(), timeout=float(call["max_duration_sec"])
+            )
+            event = json.loads(raw_msg)
+            event_type = event.get("event")
+
+            if event_type == "media":
+                # Accumulate incoming 20ms G.711 PCMU audio packets from receptionist
+                chunk = base64.b64decode(event["media"]["payload"])
+                audio_buffer.extend(chunk)
+
+                # Trigger turn processing once ~1.5s of speech (12,000 bytes at 8kHz) or VAD end-of-speech arrives
+                if event.get("vad_speech_end") or len(audio_buffer) >= 12000:
+                    utterance = await SovereignSpeechEngine.transcribe_pcmu_chunk(
+                        bytes(audio_buffer), call["language"]
+                    )
+                    audio_buffer.clear()
+
+                    decision = await ConciergeDialogueAgent.generate_next_turn(call, utterance)
+                    tts_bytes = await SovereignSpeechEngine.synthesize_pcmu_speech(
+                        decision["reply_text"], call["language"]
+                    )
+
+                    await websocket.send_json({
+                        "event": "media",
+                        "call_id": call_id,
+                        "transcript_text": decision["reply_text"],
+                        "media": {
+                            "encoding": "audio/pcmu",
+                            "sample_rate": 8000,

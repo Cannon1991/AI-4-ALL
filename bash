@@ -38,3 +38,5 @@ curl -k https://localhost:8443/v1/telco/ussd/callback
 curl -k --cert nginx/certs/mtn_client.crt --key nginx/certs/mtn_client.key \
   -X POST https://localhost:8443/v1/telco/ussd/callback \
   -d "sessionId=123&serviceCode=*700#&phoneNumber=+2348030000000&text="
+docker compose run --rm ml_trainer
+docker compose exec ml_inference python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8001/reload', method='POST'))"

@@ -9,3 +9,5 @@ docker compose up --build -d
 curl http://localhost:8000/health
 pip install pytest httpx fastapi
 pytest -v
+pip install numpy pandas scikit-learn lightgbm onnxmltools skl2onnx onnxruntime
+python ml_scoring_pipeline.py

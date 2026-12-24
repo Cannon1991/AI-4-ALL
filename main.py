@@ -1530,3 +1530,257 @@ volumes:
 networks:
   sovereign_net:
     driver: bridge
+import os
+import json
+import uuid
+import random
+import hashlib
+from pathlib import Path
+from contextlib import asynccontextmanager
+from typing import Dict, Any, Optional
+import numpy as np
+import redis.asyncio as redis
+import asyncpg
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://naija_admin:sovereign_gbb_2026@localhost:5432/naijaassist_db")
+NIN_HASH_SALT = os.getenv("NIN_HASH_SALT", "dev_salt")
+ONNX_MODEL_DIR = Path(os.getenv("ONNX_MODEL_DIR", "./onnx_models"))
+
+SESSION_TTL_SEC = 1800
+ACTION_TTL_SEC = 600
+
+redis_client: Optional[redis.Redis] = None
+pg_pool: Optional[asyncpg.Pool] = None
+welfare_onnx: Optional[ort.InferenceSession] = None
+housing_onnx: Optional[ort.InferenceSession] = None
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global redis_client, pg_pool, welfare_onnx, housing_onnx
+    redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+    pg_pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10)
+
+    w_path = ONNX_MODEL_DIR / "welfare_eligibility_v1.onnx"
+    h_path = ONNX_MODEL_DIR / "real_estate_prequal_v1.onnx"
+    if w_path.exists():
+        welfare_onnx = ort.InferenceSession(str(w_path), providers=["CPUExecutionProvider"])
+    if h_path.exists():
+        housing_onnx = ort.InferenceSession(str(h_path), providers=["CPUExecutionProvider"])
+
+    yield
+    await redis_client.close()
+    await pg_pool.close()
+
+app = FastAPI(title="NaijaAssist Unified Sovereign Stack", lifespan=lifespan)
+
+# Simulated NIMC Registry for KYC & feature enrichment
+MOCK_NIMC = {
+    "12345678901": {
+        "full_name": "Amina Yusuf",
+        "state_code": "KAN",
+        "lga_code": "KN-04",
+        "monthly_income_ngn": 45000.0,
+        "household_size": 5,
+        "dependents_count": 4,
+        "is_smallholder_farmer": 1,
+        "is_msme_artisan": 0,
+        "nhf_months_contributed": 0,
+        "lga_climate_shock_index": 0.62,
+        "regional_cpi_multiplier": 1.12,
+    },
+    "98765432109": {
+        "full_name": "Chinedu Okafor",
+        "state_code": "LOS",
+        "lga_code": "LA-11",
+        "monthly_income_ngn": 320000.0,
+        "household_size": 3,
+        "dependents_count": 2,
+        "is_smallholder_farmer": 0,
+        "is_msme_artisan": 1,
+        "nhf_months_contributed": 18,
+        "lga_climate_shock_index": 0.15,
+        "regional_cpi_multiplier": 1.25,
+    },
+}
+
+def hash_nin(nin: str) -> str:
+    return hashlib.sha256(f"{NIN_HASH_SALT}:{nin}".encode()).hexdigest()
+
+class EventIn(BaseModel):
+    channel: str = Field(..., example="whatsapp")
+    provider: str = Field(..., example="mtn")
+    user_msisdn: str = Field(..., example="+2348030000000")
+    text: str = Field(..., example="Check my welfare grant or FMBN housing eligibility")
+
+class KYCIn(BaseModel):
+    user_msisdn: str = Field(..., example="+2348030000000")
+    nin: str = Field(..., min_length=11, max_length=11, example="12345678901")
+
+class ApproveIn(BaseModel):
+    user_msisdn: str = Field(..., example="+2348030000000")
+    action_id: str
+    otp_code: str
+    approved: bool = True
+
+def run_onnx_welfare(profile: Dict[str, Any]) -> float:
+    if welfare_onnx is None:
+        return 0.91 if profile["is_smallholder_farmer"] else 0.64
+    vec = np.array([[
+        profile["monthly_income_ngn"],
+        profile["household_size"],
+        profile["dependents_count"],
+        profile["is_smallholder_farmer"],
+        profile["is_msme_artisan"],
+        profile["lga_climate_shock_index"],
+        profile["regional_cpi_multiplier"],
+    ]], dtype=np.float32)
+    return float(welfare_onnx.run(None, {"input": vec})[1][0][1])
+
+@app.get("/health")
+async def health():
+    await redis_client.ping()
+    async with pg_pool.acquire() as conn:
+        listings_count = await conn.fetchval("SELECT COUNT(*) FROM housing_listings")
+    return {
+        "status": "healthy",
+        "redis": "ok",
+        "postgres_postgis": "ok",
+        "seeded_housing_listings": listings_count,
+        "onnx_welfare_loaded": welfare_onnx is not None,
+        "onnx_housing_loaded": housing_onnx is not None,
+    }
+
+@app.post("/v1/orchestrator/events")
+async def route_event(event: EventIn):
+    sess_key = f"session:{event.user_msisdn}"
+    raw_sess = await redis_client.get(sess_key)
+    session = json.loads(raw_sess) if raw_sess else {
+        "session_id": f"sess_{uuid.uuid4().hex[:8]}",
+        "user_msisdn": event.user_msisdn,
+        "channel": event.channel,
+        "provider": event.provider,
+        "kyc_verified": False,
+        "nin": None,
+    }
+
+    t = event.text.lower()
+    if any(k in t for k in ["house", "mortgage", "fmbn", "estate"]):
+        act_type = "REAL_ESTATE_PREQUAL"
+        summary = "FMBN 6% NHF Mortgage & Verified FHA Estate Matching"
+    elif any(k in t for k in ["train", "nrc", "ibadan", "kaduna"]):
+        act_type = "NRC_TICKET_BOOKING"
+        summary = "Lagos -> Ibadan Standard Train (₦3,600)"
+    else:
+        act_type = "WELFARE_PREDICTIVE_APPLICATION"
+        summary = "FGN Social Investment & Input Subsidy Predictive Scan"
+
+    act_id = f"act_{uuid.uuid4().hex[:6]}"
+    action_data = {
+        "action_id": act_id,
+        "user_msisdn": event.user_msisdn,
+        "type": act_type,
+        "summary": summary,
+    }
+    await redis_client.setex(f"action:{act_id}", ACTION_TTL_SEC, json.dumps(action_data))
+    await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    return {
+        "session_id": session["session_id"],
+        "pending_action_id": act_id,
+        "action_type": act_type,
+        "summary": summary,
+        "next_step": "Verify NIN at /v1/auth/kyc/initiate, then approve at /v1/actions/approve",
+    }
+
+@app.post("/v1/auth/kyc/initiate")
+async def initiate_kyc(req: KYCIn):
+    sess_key = f"session:{req.user_msisdn}"
+    raw_sess = await redis_client.get(sess_key)
+    if not raw_sess:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    citizen = MOCK_NIMC.get(req.nin)
+    if not citizen:
+        raise HTTPException(status_code=404, detail="NIN not found in NIMC")
+
+    otp = str(random.randint(100000, 999999))
+    session = json.loads(raw_sess)
+    session["nin"] = req.nin
+    session["pending_otp"] = otp
+    await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    return {"status": "OTP_SENT", "citizen": citizen["full_name"], "demo_otp": otp}
+
+@app.post("/v1/actions/approve")
+async def approve_action(req: ApproveIn):
+    sess_key = f"session:{req.user_msisdn}"
+    act_key = f"action:{req.action_id}"
+    raw_sess, raw_act = await redis_client.get(sess_key), await redis_client.get(act_key)
+
+    if not raw_sess or not raw_act:
+        raise HTTPException(status_code=404, detail="Session or pending action expired")
+
+    session = json.loads(raw_sess)
+    action = json.loads(raw_act)
+
+    if not session.get("kyc_verified"):
+        if req.otp_code != session.get("pending_otp"):
+            raise HTTPException(status_code=401, detail="Invalid OTP")
+        session["kyc_verified"] = True
+        session["pending_otp"] = None
+        await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    await redis_client.delete(act_key)
+    if not req.approved:
+        return {"status": "CANCELLED", "action_id": req.action_id}
+
+    citizen = MOCK_NIMC[session["nin"]]
+    c_token = hash_nin(session["nin"])
+    receipt = f"FGN-{uuid.uuid4().hex[:8].upper()}"
+    ml_result: Dict[str, Any] = {}
+
+    async with pg_pool.acquire() as conn:
+        # Upsert pseudonymized profile into PostgreSQL feature store
+        await conn.execute(
+            """
+            INSERT INTO citizen_profiles
+            (citizen_token, state_code, lga_code, household_size, dependents_count,
+             estimated_monthly_income_ngn, nhf_months_contributed, is_smallholder_farmer, is_msme_artisan)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (citizen_token) DO UPDATE SET updated_at = NOW()
+            """,
+            c_token, citizen["state_code"], citizen["lga_code"], citizen["household_size"],
+            citizen["dependents_count"], citizen["monthly_income_ngn"], citizen["nhf_months_contributed"],
+            citizen["is_smallholder_farmer"], citizen["is_msme_artisan"],
+        )
+
+        if action["type"] == "WELFARE_PREDICTIVE_APPLICATION":
+            prob = run_onnx_welfare(citizen)
+            ml_result = {"program": "FGN Agricultural & Household Support Grant", "match_probability": round(prob, 4)}
+            await conn.execute(
+                """
+                INSERT INTO ml_eligibility_predictions (citizen_token, domain, match_probability, explainability_reasons)
+                VALUES ($1, 'WELFARE', $2, $3::jsonb)
+                """,
+                c_token, round(prob, 4), json.dumps(["Income-to-dependent ratio & LGA climate score evaluated"]),
+            )
+
+        elif action["type"] == "REAL_ESTATE_PREQUAL":
+            rows = await conn.fetch("SELECT estate_name, unit_price_ngn FROM housing_listings WHERE title_verified = TRUE")
+            ml_result = {
+                "nhf_months": citizen["nhf_months_contributed"],
+                "verified_estates": [{"estate": r["estate_name"], "price_ngn": float(r["unit_price_ngn"])} for r in rows],
+            }
+
+        # Write immutable HITL audit log
+        await conn.execute(
+            """
+            INSERT INTO citizen_action_audit
+            (action_id, citizen_token, msisdn_masked, channel, telco_provider, action_type, payload, agency_receipt_ref)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+            """,
+            req.action_id, c_token, f"{req.user_msisdn[:7]}****{req.user_msisdn[-2:]}",

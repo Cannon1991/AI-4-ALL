@@ -41,3 +41,13 @@ RUN pip install --no-cache-dir -r requirements.ml.txt
 COPY ./ml /srv/ml/ml
 
 EXPOSE 8001
+# Dockerfile.gateway
+FROM python:3.12-slim
+
+WORKDIR /srv/app
+COPY requirements.gateway.txt .
+RUN pip install --no-cache-dir -r requirements.gateway.txt
+
+COPY ./app /srv/app/app
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

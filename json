@@ -1,0 +1,85 @@
+{
+  "event_id": "evt_9823749823",
+  "channel": "whatsapp | voice | sms | ussd",
+  "provider": "mtn | airtel | glo | meta",
+  "user_msisdn": "+2348030000000",
+  "language_hint": "en-NG | pcm | ha | yo | ig",
+  "input": {
+    "type": "text | audio_stream_url | interactive_reply",
+    "content": "Abeg help me check if I qualify for any federal grant or book train go Ibadan"
+  },
+  "timestamp": "2026-12-23T21:30:00Z"
+}
+{
+  "session_id": "sess_abc123xyz",
+  "assigned_agent": "welfare_agent",
+  "requires_kyc": true,
+  "response": {
+    "text": "I can check your welfare eligibility. Please enter your 11-digit NIN to verify your identity.",
+    "audio_tts_url": "https://naijaassist.gov.ng",
+    "interactive_buttons": []
+  }
+}
+{
+  "session_id": "sess_abc123xyz",
+  "action_id": "act_nrc_7741",
+  "otp_code": "482910",
+  "user_consent": true
+}
+{
+  "carrier": "mtn",
+  "target_msisdn": "+2348021112222",
+  "caller_id_mask": "0700-NAIJA-AI",
+  "objective": "Book an outpatient dental appointment for Chinedu Okafor tomorrow at 10:00 AM.",
+  "fallback_sms_summary": true,
+  "max_duration_sec": 180
+}
+{
+  "sessionId": "ussd_883920",
+  "serviceCode": "*700#",
+  "phoneNumber": "+2348050000000",
+  "text": "1*2" 
+}
+{
+  "messaging_product": "whatsapp",
+  "to": "2348030000000",
+  "type": "document",
+  "document": {
+    "link": "https://naijaassist.gov.ng",
+    "caption": "Official NPC Birth Attestation (Digitally Signed). Valid for 30 days via this link.",
+    "filename": "NPC_Birth_Certificate_Verified.pdf"
+  }
+}
+{
+  "messaging_product": "whatsapp",
+  "to": "2348030000000",
+  "type": "interactive",
+  "interactive": {
+    "type": "button",
+    "header": {"type": "text", "text": "NRC Ticket Confirmation"},
+    "body": {
+      "text": "Route: Mobolaji Johnson (Lagos) -> Obafemi Awolowo (Ibadan)\nDate: 24 Dec 2026, 08:00 AM\nCoach: Standard (SP04) | Seat: 14A\nFare: ₦3,600"
+    },
+    "action": {
+      "buttons": [
+        {"type": "reply", "reply": {"id": "approve_act_nrc_7741", "title": "Approve & Pay"}},
+        {"type": "reply", "reply": {"id": "cancel_act_nrc_7741", "title": "Cancel"}}
+      ]
+    }
+  }
+}
+{
+  "citizen_token": "8f94e2c1...9a0b",
+  "domain": "REAL_ESTATE",
+  "eligible_properties": [
+    {
+      "property_id": "550e8400-e29b-41d4-a716-446655440000",
+      "estate_name": "FHA Renewed Hope Estate, Karsana (Abuja)",
+      "unit_price_ngn": 14500000,
+      "recommended_financing": "FMBN NHF 6% Single-Digit Mortgage",
+      "estimated_monthly_repayment_ngn": 84050,
+      "approval_probability": 0.924,
+      "explainability_summary": "You have 18 consecutive months of NHF contributions, C-of-O title is verified with AGIS, and repayment is 26% of your monthly income."
+    }
+  ]
+}

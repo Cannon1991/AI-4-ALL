@@ -2861,3 +2861,206 @@ def test_rejects_unapproved_certificate():
     )
     assert res.status_code == 403
     assert res.json()["error_code"] == "UNAUTHORIZED_CARRIER_CERT"
+import os
+import re
+import asyncio
+import ipaddress
+import logging
+from contextlib import asynccontextmanager
+from typing import Dict, Tuple, Optional
+import asyncpg
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+
+logger = logging.getLogger("naijaassist.security.mtls")
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://naija_admin:sovereign_gbb_2026@postgres:5432/naijaassist_db",
+)
+
+# Default Sovereign Partner CA Allowlist (MTN, Airtel, Glo)
+APPROVED_TELCO_CERTIFICATES: Dict[Tuple[str, str], str] = {
+    ("MTN-NG-USSD-CORE", "MTN Nigeria Communications PLC"): "mtn",
+    ("MTN-NG-SIP-GW", "MTN Nigeria Communications PLC"): "mtn",
+    ("AIRTEL-NG-USSD-CORE", "Airtel Networks Limited"): "airtel",
+    ("AIRTEL-NG-SIP-GW", "Airtel Networks Limited"): "airtel",
+    ("GLO-NG-USSD-CORE", "Globacom Limited"): "glo",
+    ("GLO-NG-SIP-GW", "Globacom Limited"): "glo",
+}
+
+TRUSTED_PROXY_SUBNETS = [
+    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+]
+
+def is_trusted_proxy(client_ip: Optional[str]) -> bool:
+    if not client_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip)
+        return any(addr in net for net in TRUSTED_PROXY_SUBNETS)
+    except ValueError:
+        return False
+
+def parse_x509_dn(dn_header: str) -> Dict[str, str]:
+    fields: Dict[str, str] = {}
+    if dn_header.startswith("/"):
+        parts = [p for p in dn_header.split("/") if "=" in p]
+    else:
+        parts = [p.strip() for p in re.split(r"(?<!\\),", dn_header) if "=" in p]
+
+    for part in parts:
+        key, val = part.split("=", 1)
+        fields[key.strip().upper()] = val.strip()
+    return fields
+
+async def write_mtls_audit_log(
+    pool: Optional[asyncpg.Pool],
+    carrier: Optional[str],
+    client_dn: str,
+    cert_serial: str,
+    peer_ip: str,
+    path: str,
+    status_code: int,
+    rejection_reason: Optional[str] = None,
+) -> None:
+    """Asynchronously persists mTLS verification outcomes to PostgreSQL."""
+    if pool is None:
+        return
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO telco_mtls_audit_log
+                (verified_carrier, client_dn, cert_serial, peer_ip, request_path, http_status, rejection_reason)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                """,
+                carrier,
+                client_dn[:500] if client_dn else None,
+                cert_serial[:64],
+                peer_ip,
+                path[:200],
+                status_code,
+                rejection_reason,
+            )
+    except Exception as exc:
+        logger.error(f"Failed to persist mTLS audit log to PostgreSQL: {exc}")
+
+# ==============================================================================
+# DATABASE-BACKED TELCO mTLS MIDDLEWARE
+# ==============================================================================
+
+class TelcoMTLSValidationMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, protected_prefix: str = "/v1/telco/"):
+        super().__init__(app)
+        self.protected_prefix = protected_prefix
+
+    async def dispatch(self, request: Request, call_next):
+        if not request.url.path.startswith(self.protected_prefix):
+            return await call_next(request)
+
+        pool: Optional[asyncpg.Pool] = getattr(request.app.state, "pg_pool", None)
+        peer_ip = request.client.host if request.client else "0.0.0.0"
+        client_dn_raw = request.headers.get("X-Telco-Client-DN", "").strip()
+        cert_serial = request.headers.get("X-Telco-Cert-Serial", "UNKNOWN").strip()
+
+        # 1. Verify internal NGINX reverse proxy origin
+        if not is_trusted_proxy(peer_ip):
+            asyncio.create_task(
+                write_mtls_audit_log(
+                    pool, None, client_dn_raw, cert_serial, peer_ip,
+                    request.url.path, 403, "UNTRUSTED_INGRESS"
+                )
+            )
+            return JSONResponse(
+                status_code=403,
+                content={"error_code": "UNTRUSTED_INGRESS", "message": "Direct access forbidden."},
+            )
+
+        # 2. Check presence of X-Telco-Client-DN header
+        if not client_dn_raw or client_dn_raw.upper() == "(NONE)":
+            asyncio.create_task(
+                write_mtls_audit_log(
+                    pool, None, client_dn_raw, cert_serial, peer_ip,
+                    request.url.path, 401, "MISSING_MTLS_CERT"
+                )
+            )
+            return JSONResponse(
+                status_code=401,
+                content={"error_code": "MISSING_MTLS_CERT", "message": "Carrier mTLS certificate required."},
+            )
+
+        # 3. Validate Common Name (CN) & Organization (O) against allowlist
+        dn_fields = parse_x509_dn(client_dn_raw)
+        verified_carrier = APPROVED_TELCO_CERTIFICATES.get(
+            (dn_fields.get("CN", ""), dn_fields.get("O", ""))
+        )
+
+        if not verified_carrier:
+            asyncio.create_task(
+                write_mtls_audit_log(
+                    pool, None, client_dn_raw, cert_serial, peer_ip,
+                    request.url.path, 403, "UNAUTHORIZED_CARRIER_CERT"
+                )
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error_code": "UNAUTHORIZED_CARRIER_CERT",
+                    "message": "Client certificate is not on the approved NCC/GBB telco allowlist.",
+                },
+            )
+
+        # 4. Attach verified carrier identity & log successful handshake asynchronously
+        request.state.verified_carrier = verified_carrier
+        request.state.telco_cert_serial = cert_serial
+
+        response = await call_next(request)
+        asyncio.create_task(
+            write_mtls_audit_log(
+                pool, verified_carrier, client_dn_raw, cert_serial, peer_ip,
+                request.url.path, response.status_code, None
+            )
+        )
+        return response
+
+# ==============================================================================
+# FASTAPI LIFESPAN & AUDIT QUERY ENDPOINT
+# ==============================================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.pg_pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10)
+    yield
+    await app.state.pg_pool.close()
+
+app = FastAPI(title="NaijaAssist Telco Gateway (DB-Audited)", lifespan=lifespan)
+app.add_middleware(TelcoMTLSValidationMiddleware)
+
+@app.post("/v1/telco/ussd/callback")
+async def ussd_callback(request: Request):
+    return {
+        "status": "ACCEPTED",
+        "verified_carrier": request.state.verified_carrier,
+        "cert_serial": request.state.telco_cert_serial,
+    }
+
+@app.get("/v1/admin/mtls-audit")
+async def get_recent_mtls_logs(limit: int = 20):
+    """Allows NITDA / NCC security auditors to inspect recent carrier mTLS handshakes."""
+    async with app.state.pg_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT log_id, verified_carrier, cert_serial, peer_ip, request_path,
+                   http_status, rejection_reason, created_at
+            FROM telco_mtls_audit_log
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    return [dict(r) for r in rows]

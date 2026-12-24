@@ -38,7 +38,7 @@ if "pending_action" not in st.session_state:
     st.session_state.pending_action = None
 
 if "kyc_stage" not in st.session_state:
-    st.session_state.kyc_stage = "IDLE"  # IDLE | AWAITING_NIN | AWAITING_OTP | VERIFIED
+    st.session_state.kyc_stage = "IDLE"
 
 if "generated_otp" not in st.session_state:
     st.session_state.generated_otp = None
@@ -117,6 +117,7 @@ with st.sidebar:
             "5. ICT, Construction & Real Estate Hub",
         ],
     )
+    provider_short = selected_provider.split(" ")[1]
 
     selected_lang = st.selectbox(
         "Preferred Language (N-ATLAS)",
@@ -164,14 +165,13 @@ tab_whatsapp, tab_ussd, tab_voice, tab_tv, tab_audit = st.tabs([
 # ------------------------------------------------------------------------------
 with tab_whatsapp:
     st.subheader("WhatsApp & Conversational AI Agents (Zero-App Interface)")
-
     col_chat, col_hitl = st.columns([2, 1])
 
     with col_chat:
         for msg in st.session_state.chat_history:
             with st.chat_message(msg["role"]):
                 if msg.get("agent"):
-                    st.caption(f"**{msg['agent']}** • {selected_provider.split(' ')[1]}")
+                    st.caption(f"**{msg['agent']}** • {provider_short}")
                 st.markdown(msg["content"])
 
         prompt = st.chat_input("Message NaijaAssist (e.g., 'Book train to Ibadan' or 'Check welfare grants')...")
@@ -187,10 +187,10 @@ with tab_whatsapp:
                     "summary": "Mobolaji Johnson (Lagos) -> Obafemi Awolowo (Ibadan) | Standard Class | ₦3,600",
                 }
                 reply = (
-                    f"I found an available NRC train seat:\n"
-                    f"- **Route:** Lagos -> Ibadan (Tomorrow, 08:00 AM)\n"
-                    f"- **Fare:** ₦3,600 (Standard Class)\n\n"
-                    f"Please authorize this booking in the **Identity & Approval Panel** on the right."
+                    "I found an available NRC train seat:\n"
+                    "- **Route:** Lagos -> Ibadan (Tomorrow, 08:00 AM)\n"
+                    "- **Fare:** ₦3,600 (Standard Class)\n\n"
+                    "Please authorize this booking in the **Identity & Approval Panel** on the right."
                 )
             elif any(w in low for w in ["house", "mortgage", "fmbn", "land", "estate"]):
                 agent = "Real Estate & Housing Agent"
@@ -243,3 +243,4 @@ with tab_whatsapp:
                 nin_input = st.text_input("Enter 11-Digit NIN (Demo: 12345678901 or 98765432109)", max_chars=11)
                 if st.button("Verify NIN & Send Telco OTP", type="primary"):
                     citizen = DEMO_CITIZENS.get(nin_input)
+                    if not citizen:

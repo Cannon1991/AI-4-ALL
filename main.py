@@ -2262,3 +2262,225 @@ def score_real_estate(req: HousingScoreRequest):
             f"Estimated FMBN 6% monthly repayment: ₦{monthly_repayment:,.0f} ({req.debt_to_income_ratio*100:.1f}% DTI)",
         ],
     }
+import uuid
+import random
+from datetime import datetime, timezone
+from typing import Dict, Any, Optional, List, Union
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+app = FastAPI(
+    title="NaijaAssist Broadcast TV & DTT Set-Top Box JSON-RPC API",
+    version="1.0.0",
+)
+
+# In-memory store for prototype (backed by Redis TTL keys in production)
+TV_DEVICES: Dict[str, Dict[str, Any]] = {}
+PAIRING_CODES: Dict[str, str] = {}  # pairing_code -> device_id
+
+# ==============================================================================
+# 1. JSON-RPC 2.0 ENVELOPE MODELS
+# ==============================================================================
+
+class JsonRpcRequest(BaseModel):
+    jsonrpc: str = Field("2.0", pattern="^2\\.0$")
+    method: str = Field(..., example="tv.getDailyBriefing")
+    params: Dict[str, Any] = Field(default_factory=dict)
+    id: Union[str, int, None] = Field(default=1)
+
+class JsonRpcError(BaseModel):
+    code: int
+    message: str
+    data: Optional[Any] = None
+
+class JsonRpcResponse(BaseModel):
+    jsonrpc: str = "2.0"
+    result: Optional[Any] = None
+    error: Optional[JsonRpcError] = None
+    id: Union[str, int, None]
+
+# ==============================================================================
+# 2. LOCALIZED STATE BRIEFING CATALOG (DTT Carousel & Smart TV Feed)
+# ==============================================================================
+
+STATE_BRIEFINGS = {
+    "LOS": [
+        {
+            "card_id": "brief_los_01",
+            "category": "TRANSIT",
+            "title": "NRC Lagos–Ibadan Holiday Train Schedule",
+            "summary": "Morning train departs Mobolaji Johnson Station (Ebute Metta) at 08:00 AM. 42 Standard seats available.",
+            "badge": "₦3,600 Standard",
+            "remote_action": {"key": "GREEN", "label": "Book via Phone QR", "intent": "BOOK_NRC_LOS_IB"},
+        },
+        {
+            "card_id": "brief_los_02",
+            "category": "REAL_ESTATE",
+            "title": "FMBN Cooperative Housing Scheme — Epe",
+            "summary": "6% single-digit NHF mortgage applications open for verified contributors. Units from ₦9.8M.",
+            "badge": "Verified LASG C-of-O",
+            "remote_action": {"key": "YELLOW", "label": "Check Eligibility", "intent": "CHECK_FMBN_LOS"},
+        },
+    ],
+    "KAN": [
+        {
+            "card_id": "brief_kan_01",
+            "category": "AGRICULTURE & WELFARE",
+            "title": "Dry-Season Fertilizer & Input Voucher Rollout",
+            "summary": "Smallholder farmers in Kano LGAs qualify for 50% subsidized NPK fertilizer and ₦150,000 input vouchers.",
+            "badge": "FMARD / NSIP Active",
+            "remote_action": {"key": "GREEN", "label": "Claim Voucher", "intent": "CLAIM_AGRI_KAN"},
+        },
+    ],
+}
+
+# ==============================================================================
+# 3. JSON-RPC METHOD HANDLERS
+# ==============================================================================
+
+def rpc_get_daily_briefing(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Returns 10-foot UI visual cards and localized N-ATLAS audio narration URLs
+    for DTT set-top boxes (FreeTV, StarTimes, GOtv) and Smart TVs.
+    """
+    device_id = params.get("device_id", "stb_unknown")
+    state_code = params.get("state_code", "LOS").upper()
+    language = params.get("language", "en-NG")  # en-NG | pcm | ha | yo | ig
+
+    cards = STATE_BRIEFINGS.get(state_code, STATE_BRIEFINGS["LOS"])
+    device_state = TV_DEVICES.get(device_id, {"paired": False})
+
+    return {
+        "device_id": device_id,
+        "state_code": state_code,
+        "language": language,
+        "is_household_paired": device_state.get("paired", False),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "audio_briefing_stream": f"https://naijaassist.gov.ng{state_code.lower()}_{language}.aac",
+        "cards": cards,
+        "footer_ticker": "Dial *700# on MTN, Airtel, or Glo or scan QR with WhatsApp to apply for any benefit.",
+    }
+
+def rpc_initiate_pairing(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Generates a 6-character code so a household member can link their NIMC-verified
+    WhatsApp/SMS session to the TV screen without typing their NIN on a remote control.
+    """
+    device_id = params.get("device_id")
+    if not device_id:
+        raise ValueError("Missing required parameter: device_id")
+
+    pair_code = f"TV{random.randint(1000, 9999)}"
+    TV_DEVICES[device_id] = {
+        "device_id": device_id,
+        "paired": False,
+        "pair_code": pair_code,
+        "household_name": None,
+        "personalized_benefits": [],
+    }
+    PAIRING_CODES[pair_code] = device_id
+
+    return {
+        "device_id": device_id,
+        "pairing_code": pair_code,
+        "whatsapp_deep_link": f"https://wa.me{pair_code}",
+        "sms_instruction": f"Text PAIR {pair_code} to 700 on MTN, Airtel, or Glo",
+        "expires_in_sec": 300,
+    }
+
+def rpc_get_household_benefits(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fetches personalized welfare & housing matches once the TV is paired via phone."""
+    device_id = params.get("device_id")
+    device = TV_DEVICES.get(device_id)
+
+    if not device or not device.get("paired"):
+        return {
+            "paired": False,
+            "message": "Television not yet linked. Press RED on your remote to display a WhatsApp/SMS pairing code.",
+        }
+
+    return {
+        "paired": True,
+        "household_name": device["household_name"],
+        "qualified_programs": device["personalized_benefits"],
+        "remote_prompt": "Press GREEN to send application approval prompt to your paired phone.",
+    }
+
+def rpc_trigger_phone_action(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    When a user presses GREEN/YELLOW on a TV card, dispatches the HITL approval
+    prompt directly to their linked WhatsApp or SMS number.
+    """
+    device_id = params.get("device_id")
+    intent = params.get("intent", "GENERAL_INQUIRY")
+    device = TV_DEVICES.get(device_id)
+
+    if not device or not device.get("paired"):
+        return {
+            "status": "PAIRING_REQUIRED",
+            "message": "Link your phone first so we can send the approval prompt to your WhatsApp/SMS.",
+        }
+
+    action_id = f"act_tv_{uuid.uuid4().hex[:6]}"
+    return {
+        "status": "DISPATCHED_TO_PHONE",
+        "action_id": action_id,
+        "intent": intent,
+        "message": f"Check your phone ({device['masked_phone']}) to confirm and enter your OTP.",
+    }
+
+RPC_METHODS = {
+    "tv.getDailyBriefing": rpc_get_daily_briefing,
+    "tv.initiatePairing": rpc_initiate_pairing,
+    "tv.getHouseholdBenefits": rpc_get_household_benefits,
+    "tv.triggerPhoneAction": rpc_trigger_phone_action,
+}
+
+# ==============================================================================
+# 4. JSON-RPC 2.0 ENDPOINT & PHONE-SIDE PAIRING CALLBACK
+# ==============================================================================
+
+@app.post("/v1/tv/rpc", response_model=JsonRpcResponse)
+async def handle_tv_json_rpc(req: JsonRpcRequest):
+    """Single JSON-RPC 2.0 endpoint for DTT Set-Top Boxes and Smart TV clients."""
+    handler = RPC_METHODS.get(req.method)
+    if not handler:
+        return JsonRpcResponse(
+            id=req.id,
+            error=JsonRpcError(code=-32601, message=f"Method not found: {req.method}"),
+        )
+
+    try:
+        result = handler(req.params)
+        return JsonRpcResponse(id=req.id, result=result)
+    except ValueError as exc:
+        return JsonRpcResponse(
+            id=req.id,
+            error=JsonRpcError(code=-32602, message=str(exc)),
+        )
+
+@app.post("/v1/tv/pair/confirm")
+async def confirm_tv_pairing_from_phone(pair_code: str, citizen_name: str, masked_phone: str):
+    """Called internally by the WhatsApp/SMS Orchestrator once the user verifies NIN + OTP."""
+    device_id = PAIRING_CODES.pop(pair_code.upper(), None)
+    if not device_id or device_id not in TV_DEVICES:
+        raise HTTPException(status_code=404, detail="Invalid or expired TV pairing code")
+
+    TV_DEVICES[device_id].update({
+        "paired": True,
+        "household_name": citizen_name,
+        "masked_phone": masked_phone,
+        "personalized_benefits": [
+            {
+                "program": "Renewed Hope Conditional Cash Transfer",
+                "amount": "₦25,000 / month",
+                "match_score": "92%",
+            },
+            {
+                "program": "FMARD Agricultural Input Subsidy",
+                "amount": "₦150,000 Voucher",
+                "match_score": "94%",
+            },
+        ],
+    })
+    return {"status": "TV_PAIRED", "device_id": device_id, "household": citizen_name}

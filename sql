@@ -153,3 +153,17 @@ VALUES
     ('FHA Renewed Hope Estate, Karsana (Abuja)', 'AGIS-COFO-99281', TRUE, 'FCT', ST_GeogFromText('SRID=4326;POINT(7.3586 9.1245)'), 12500000, 120),
     ('FMBN Cooperative Housing Scheme, Epe (Lagos)', 'LASG-COFO-44102', TRUE, 'LOS', ST_GeogFromText('SRID=4326;POINT(3.9833 6.5833)'), 9800000, 85)
 ON CONFLICT (registry_title_ref) DO NOTHING;
+CREATE TABLE IF NOT EXISTS telco_mtls_audit_log (
+    log_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    verified_carrier VARCHAR(20),            -- 'mtn', 'airtel', 'glo', or NULL if rejected
+    client_dn TEXT,                          -- Raw X-Telco-Client-DN header
+    cert_serial VARCHAR(64),                 -- X.509 certificate serial number
+    peer_ip VARCHAR(45) NOT NULL,            -- Proxy or direct ingress IP
+    request_path VARCHAR(200) NOT NULL,
+    http_status INT NOT NULL,                -- 200 (Allowed), 401 (Missing), 403 (Unauthorized)
+    rejection_reason VARCHAR(60),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_mtls_carrier_time ON telco_mtls_audit_log(verified_carrier, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mtls_rejected ON telco_mtls_audit_log(http_status) WHERE http_status >= 400;

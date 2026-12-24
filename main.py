@@ -271,3 +271,309 @@ def route_event(event: IncomingEvent):
             "agent": AgentType.ROUTER,
             "message": (
                 "Welcome to NaijaAssist (Powered by FGN & Telco Partners). How can I help you today?\n"
+openapi: 3.1.0
+info:
+  title: NaijaAssist Sovereign AI Gateway API
+  version: 1.0.0
+  description: |
+    Omnichannel AI, Machine Learning, and Predictive Analytics API for the Federal Republic of Nigeria.
+    Integrates MTN Nigeria, Airtel Nigeria, Globacom (Glo), WhatsApp Business Cloud API, Broadcast TV hubs,
+    and MDA backends (NIMC, NRC, NSIP, FMBN).
+  contact:
+    name: NCAIR & Galaxy Backbone Engineering Team
+    email: api-support@naijaassist.gov.ng
+servers:
+  - url: https://naijaassist.gov.ng
+    description: Sovereign Production Gateway (Galaxy Backbone Tier-4 Abuja)
+  - url: https://naijaassist.gov.ng
+    description: NITDA Regulatory Sandbox Environment
+
+security:
+  - HmacSignatureAuth: []
+  - BearerAuth: []
+
+tags:
+  - name: Orchestrator
+    description: Central Router Agent and canonical multi-channel event ingestion
+  - name: Identity & HITL
+    description: NIMC NIN verification, telco OTP dispatch, and explicit action approval
+  - name: Telco Gateways
+    description: MTN, Airtel, and Glo USSD (*700#) and outbound voice concierge endpoints
+  - name: WhatsApp Webhooks
+    description: Meta WhatsApp Business Cloud API webhook receiver and interactive delivery
+
+paths:
+  /orchestrator/events:
+    post:
+      tags: [Orchestrator]
+      summary: Route canonical user event to specialized AI agents
+      description: |
+        Normalizes incoming text, audio streams, or interactive replies from WhatsApp, Voice, SMS,
+        USSD, or Smart TV and dispatches them to one of the 7 domain agents.
+      operationId: routeCanonicalEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IncomingEvent'
+      responses:
+        '200':
+          description: Agent response generated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrchestratorResponse'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+        '502':
+          $ref: '#/components/responses/UpstreamAgencyError'
+
+  /auth/kyc/initiate:
+    post:
+      tags: [Identity & HITL]
+      summary: Initiate NIMC identity handshake and OTP dispatch
+      description: Validates an 11-digit NIN against NIMC and triggers a 6-digit SMS OTP via the user's telco.
+      operationId: initiateKycVerification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KYCInitiateRequest'
+      responses:
+        '200':
+          description: OTP dispatched to NIMC-registered phone number
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KYCInitiateResponse'
+        '404':
+          description: Session or NIN not found in NIMC registry
+
+  /actions/approve:
+    post:
+      tags: [Identity & HITL]
+      summary: Execute pending high-stakes action with explicit citizen approval
+      description: |
+        Human-in-the-Loop (HITL) confirmation endpoint required before booking NRC tickets,
+        issuing civil certificates, or submitting welfare/housing applications.
+      operationId: approvePendingAction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActionApprovalRequest'
+      responses:
+        '200':
+          description: Action executed or cancelled per user instruction
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActionApprovalResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedKycError'
+        '404':
+          description: Invalid session_id or action_id
+
+  /telco/voice/outbound:
+    post:
+      tags: [Telco Gateways]
+      summary: Trigger outbound AI Voice Concierge call
+      description: Places a real-time voice call via MTN, Airtel, or Glo SIP trunks to book appointments or make reservations on the citizen's behalf.
+      operationId: triggerOutboundVoiceCall
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OutboundVoiceRequest'
+      responses:
+        '202':
+          description: Outbound call queued on carrier SIP trunk
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  call_id:
+                    type: string
+                    example: call_mtn_992831
+                  status:
+                    type: string
+                    example: INITIATED
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
+  /telco/ussd/callback:
+    post:
+      tags: [Telco Gateways]
+      summary: Telco USSD (*700#) state machine callback
+      description: Handles GSM-7 USSD sessions from feature phones across MTN, Airtel, and Glo.
+      operationId: handleUssdCallback
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [sessionId, serviceCode, phoneNumber]
+              properties:
+                sessionId:
+                  type: string
+                  example: ussd_883920
+                serviceCode:
+                  type: string
+                  example: "*700#"
+                phoneNumber:
+                  type: string
+                  example: "+2348050000000"
+                text:
+                  type: string
+                  example: "1*12345678901"
+      responses:
+        '200':
+          description: Plain text USSD menu prefixed with CON or END (max 160 chars)
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: "CON Welcome to NaijaAssist (*700#)\n1. Check Welfare Grants\n2. Book NRC Train"
+
+  /webhooks/whatsapp:
+    get:
+      tags: [WhatsApp Webhooks]
+      summary: Meta WhatsApp Cloud API webhook verification challenge
+      operationId: verifyWhatsAppWebhook
+      parameters:
+        - name: hub.mode
+          in: query
+          required: true
+          schema:
+            type: string
+            example: subscribe
+        - name: hub.verify_token
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: hub.challenge
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Returns hub.challenge plain text string
+          content:
+            text/plain:
+              schema:
+                type: string
+    post:
+      tags: [WhatsApp Webhooks]
+      summary: Receive inbound WhatsApp messages, voice notes, and button replies
+      operationId: receiveWhatsAppEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WhatsAppWebhookPayload'
+      responses:
+        '200':
+          description: Event acknowledged
+
+components:
+  securitySchemes:
+    HmacSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Signature-256
+      description: HMAC-SHA256 signature of the raw request payload for Telco and Meta webhooks
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  responses:
+    UnauthorizedKycError:
+      description: NIN or OTP verification failed or expired
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error_code: KYC_UNVERIFIED
+            message: Invalid or expired 6-digit OTP. Please request a new code.
+    RateLimitError:
+      description: Daily quota exceeded for outbound calls or sessions
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error_code: TELCO_RATE_LIMIT
+            message: Daily limit of 5 outbound concierge calls reached. Request downgraded to SMS.
+    UpstreamAgencyError:
+      description: Upstream MDA API (NIMC, NRC, FMBN) timed out
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error_code: AGENCY_UPSTREAM_TIMEOUT
+            message: NRC ticketing server is temporarily slow. Your seat hold will be retried via SMS.
+
+  schemas:
+    ChannelEnum:
+      type: string
+      enum: [whatsapp, voice, sms, ussd, smart_tv]
+
+    ProviderEnum:
+      type: string
+      enum: [mtn, airtel, glo, meta, nbc_broadcast, gbb_portal]
+
+    AgentEnum:
+      type: string
+      enum:
+        - router_agent
+        - welfare_agent
+        - transit_agent
+        - civic_agent
+        - real_estate_agent
+        - finance_agent
+        - concierge_agent
+        - agri_agent
+
+    IncomingEvent:
+      type: object
+      required: [event_id, channel, provider, user_msisdn, input]
+      properties:
+        event_id:
+          type: string
+          example: evt_9823749823
+        channel:
+          $ref: '#/components/schemas/ChannelEnum'
+        provider:
+          $ref: '#/components/schemas/ProviderEnum'
+        user_msisdn:
+          type: string
+          pattern: '^\+234[0-9]{10}$'
+          example: "+2348030000000"
+        language_hint:
+          type: string
+          enum: [en-NG, pcm, ha, yo, ig]
+          default: en-NG
+        input:
+          type: object
+          required: [type, content]
+          properties:
+            type:
+              type: string
+              enum: [text, audio_stream_url, interactive_reply]
+            content:
+              type: string
+              example: "Abeg check if I qualify for federal grant or book train go Ibadan"
+        timestamp:
+          type: string

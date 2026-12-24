@@ -4,3 +4,4 @@ export WHATSAPP_VERIFY_TOKEN="naijaassist_verify_2026"
 export WHATSAPP_APP_SECRET="super_secret_meta_app_key"
 export WHATSAPP_ACCESS_TOKEN="EAABsbCS1iHgBA..."
 export WHATSAPP_PHONE_NUMBER_ID="109876543210123"
+uvicorn whatsapp_router:app --reload --port 8000

@@ -16,3 +16,21 @@ curl http://localhost:8000/health
 pip install pytest pytest-asyncio httpx asyncpg
 docker compose up -d --build
 pytest -v tests/test_sovereign_integration.py
+mkdir -p nginx/certs && cd nginx/certs
+
+# 1. Generate Sovereign Partner Root CA
+openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
+  -keyout sovereign_partner_ca.key -out sovereign_partner_ca.crt \
+  -subj "/C=NG/ST=FCT/L=Abuja/O=Galaxy Backbone Limited/CN=NaijaAssist Sovereign Partner CA"
+
+# 2. Generate NGINX Server Certificate
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr \
+  -subj "/C=NG/ST=FCT/L=Abuja/O=FMCIDE/CN=telco-gw.naijaassist.gov.ng"
+openssl x509 -req -in server.csr -CA sovereign_partner_ca.crt -CAkey sovereign_partner_ca.key \
+  -CAcreateserial -out server.crt -days 365
+
+# 3. Generate MTN Nigeria Carrier Client Certificate
+openssl req -newkey rsa:2048 -nodes -keyout mtn_client.key -out mtn_client.csr \
+  -subj "/C=NG/ST=Lagos/O=MTN Nigeria Communications PLC/CN=MTN-NG-USSD-CORE"
+openssl x509 -req -in mtn_client.csr -CA sovereign_partner_ca.crt -CAkey sovereign_partner_ca.key \
+  -CAcreateserial -out mtn_client.crt -days 365

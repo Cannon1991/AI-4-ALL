@@ -1784,3 +1784,221 @@ async def approve_action(req: ApproveIn):
             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
             """,
             req.action_id, c_token, f"{req.user_msisdn[:7]}****{req.user_msisdn[-2:]}",
+import os
+import hashlib
+import pytest
+import pytest_asyncio
+import httpx
+import asyncpg
+
+BASE_URL = os.getenv("GATEWAY_URL", "http://localhost:8000")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://naija_admin:sovereign_gbb_2026@localhost:5432/naijaassist_db",
+)
+NIN_HASH_SALT = os.getenv("NIN_HASH_SALT", "fgn_gbb_sovereign_hsm_salt_2026")
+
+
+def expected_citizen_token(nin: str) -> str:
+    return hashlib.sha256(f"{NIN_HASH_SALT}:{nin}".encode()).hexdigest()
+
+
+@pytest_asyncio.fixture
+async def db_conn():
+    """Connects directly to the Dockerized PostgreSQL/PostGIS instance for assertions."""
+    conn = await asyncpg.connect(DATABASE_URL)
+    yield conn
+    await conn.close()
+
+
+@pytest_asyncio.fixture
+async def api_client():
+    """Async HTTP client targeting the live FastAPI Docker container."""
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=10.0) as client:
+        # Ensure the Docker stack is up before running tests
+        health = await client.get("/health")
+        assert health.status_code == 200, "Docker Compose stack is not running on port 8000"
+        yield client
+
+
+# ==============================================================================
+# 1. FULL END-TO-END WELFARE FLOW -> REDIS -> ONNX -> POSTGRESQL AUDIT LEDGER
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_full_welfare_nin_otp_postgres_audit_flow(api_client, db_conn):
+    msisdn = "+2348030000000"
+    nin = "12345678901"  # Amina Yusuf (Kano Smallholder Farmer)
+    c_token = expected_citizen_token(nin)
+
+    # Clean prior test records for this citizen token
+    await db_conn.execute("DELETE FROM citizen_action_audit WHERE citizen_token = $1", c_token)
+    await db_conn.execute("DELETE FROM ml_eligibility_predictions WHERE citizen_token = $1", c_token)
+    await db_conn.execute("DELETE FROM citizen_profiles WHERE citizen_token = $1", c_token)
+
+    # STEP 1: Trigger Welfare Predictive Scan via Orchestrator
+    evt_res = await api_client.post(
+        "/v1/orchestrator/events",
+        json={
+            "channel": "whatsapp",
+            "provider": "mtn",
+            "user_msisdn": msisdn,
+            "text": "Abeg check if I qualify for federal agricultural grant",
+        },
+    )
+    assert evt_res.status_code == 200
+    evt_data = evt_res.json()
+    action_id = evt_data["pending_action_id"]
+    assert evt_data["action_type"] == "WELFARE_PREDICTIVE_APPLICATION"
+
+    # STEP 2: Initiate NIMC KYC -> Dispatches 6-digit OTP stored in Redis
+    kyc_res = await api_client.post(
+        "/v1/auth/kyc/initiate",
+        json={"user_msisdn": msisdn, "nin": nin},
+    )
+    assert kyc_res.status_code == 200
+    kyc_data = kyc_res.json()
+    assert kyc_data["citizen"] == "Amina Yusuf"
+    otp_code = kyc_data["demo_otp"]
+    assert len(otp_code) == 6
+
+    # STEP 3: Approve Pending Action with OTP -> Executes ONNX & Commits to PostgreSQL
+    app_res = await api_client.post(
+        "/v1/actions/approve",
+        json={
+            "user_msisdn": msisdn,
+            "action_id": action_id,
+            "otp_code": otp_code,
+            "approved": True,
+        },
+    )
+    assert app_res.status_code == 200
+    app_data = app_res.json()
+    assert app_data["status"] == "CONFIRMED"
+    assert app_data["receipt_ref"].startswith("FGN-")
+    assert app_data["outcome"]["match_probability"] >= 0.55
+
+    # STEP 4: Verify PostgreSQL Pseudonymized Feature Store (NDPA Privacy Check)
+    profile_row = await db_conn.fetchrow(
+        "SELECT * FROM citizen_profiles WHERE citizen_token = $1", c_token
+    )
+    assert profile_row is not None
+    assert profile_row["state_code"] == "KAN"
+    assert profile_row["is_smallholder_farmer"] == 1
+
+    # STEP 5: Verify ML Prediction & Explainability Log in PostgreSQL
+    ml_row = await db_conn.fetchrow(
+        "SELECT * FROM ml_eligibility_predictions WHERE citizen_token = $1", c_token
+    )
+    assert ml_row is not None
+    assert ml_row["domain"] == "WELFARE"
+    assert float(ml_row["match_probability"]) >= 0.55
+
+    # STEP 6: Verify Immutable HITL Audit Record in PostgreSQL
+    audit_row = await db_conn.fetchrow(
+        "SELECT * FROM citizen_action_audit WHERE action_id = $1", action_id
+    )
+    assert audit_row is not None
+    assert audit_row["citizen_token"] == c_token
+    assert audit_row["agency_receipt_ref"] == app_data["receipt_ref"]
+    # Confirm raw phone number is masked for NDPA compliance
+    assert audit_row["msisdn_masked"] == "+234803****00"
+    assert nin not in str(dict(audit_row))
+
+    # STEP 7: Replay Protection Check (Re-submitting same action_id must fail with 404)
+    replay_res = await api_client.post(
+        "/v1/actions/approve",
+        json={
+            "user_msisdn": msisdn,
+            "action_id": action_id,
+            "otp_code": otp_code,
+            "approved": True,
+        },
+    )
+    assert replay_res.status_code == 404
+
+
+# ==============================================================================
+# 2. REAL ESTATE & FMBN MORTGAGE FLOW -> POSTGIS LISTINGS VERIFICATION
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_real_estate_fmbn_prequal_flow(api_client, db_conn):
+    msisdn = "+2348021112222"
+    nin = "98765432109"  # Chinedu Okafor (Lagos, 18 months NHF)
+
+    evt_res = await api_client.post(
+        "/v1/orchestrator/events",
+        json={
+            "channel": "whatsapp",
+            "provider": "airtel",
+            "user_msisdn": msisdn,
+            "text": "Check FMBN mortgage and verified FHA housing estates",
+        },
+    )
+    action_id = evt_res.json()["pending_action_id"]
+
+    kyc_res = await api_client.post(
+        "/v1/auth/kyc/initiate",
+        json={"user_msisdn": msisdn, "nin": nin},
+    )
+    otp_code = kyc_res.json()["demo_otp"]
+
+    app_res = await api_client.post(
+        "/v1/actions/approve",
+        json={
+            "user_msisdn": msisdn,
+            "action_id": action_id,
+            "otp_code": otp_code,
+            "approved": True,
+        },
+    )
+    assert app_res.status_code == 200
+    body = app_res.json()
+    assert body["action_type"] == "REAL_ESTATE_PREQUAL"
+    assert body["outcome"]["nhf_months"] == 18
+    assert len(body["outcome"]["verified_estates"]) >= 2
+
+
+# ==============================================================================
+# 3. SECURITY TEST: INVALID OTP BLOCKS EXECUTION & PREVENTS DB WRITE
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_invalid_otp_blocks_approval_and_db_write(api_client, db_conn):
+    msisdn = "+2348059998888"
+    nin = "12345678901"
+
+    evt_res = await api_client.post(
+        "/v1/orchestrator/events",
+        json={
+            "channel": "ussd",
+            "provider": "glo",
+            "user_msisdn": msisdn,
+            "text": "Book train go Ibadan",
+        },
+    )
+    action_id = evt_res.json()["pending_action_id"]
+
+    await api_client.post(
+        "/v1/auth/kyc/initiate",
+        json={"user_msisdn": msisdn, "nin": nin},
+    )
+
+    # Attempt approval with wrong 6-digit OTP
+    bad_app_res = await api_client.post(
+        "/v1/actions/approve",
+        json={
+            "user_msisdn": msisdn,
+            "action_id": action_id,
+            "otp_code": "000000",
+            "approved": True,
+        },
+    )
+    assert bad_app_res.status_code == 401
+
+    # Confirm no audit row was written to PostgreSQL
+    audit_row = await db_conn.fetchrow(
+        "SELECT * FROM citizen_action_audit WHERE action_id = $1", action_id
+    )
+    assert audit_row is None

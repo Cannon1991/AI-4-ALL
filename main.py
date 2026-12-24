@@ -2002,3 +2002,17 @@ async def test_invalid_otp_blocks_approval_and_db_write(api_client, db_conn):
         "SELECT * FROM citizen_action_audit WHERE action_id = $1", action_id
     )
     assert audit_row is None
+  nginx_proxy:
+    image: nginx:1.27-alpine
+    container_name: naijaassist_nginx
+    restart: unless-stopped
+    ports:
+      - "443:443"     # WhatsApp Cloud API & Broadcast TV Ingress
+      - "8443:8443"   # MTN, Airtel & Glo mTLS Ingress
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - gateway
+    networks:
+      - sovereign_net

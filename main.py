@@ -1229,3 +1229,235 @@ def test_meta_hmac_sha256_signature_verification(monkeypatch):
         headers={"Content-Type": "application/json", "X-Hub-Signature-256": valid_sig},
     )
     assert good_res.status_code == 200
+import os
+import json
+from pathlib import Path
+from typing import Dict, List, Any
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score
+import onnxmltools
+from onnxmltools.convert.common.data_types import FloatTensorType
+import onnxruntime as ort
+
+ARTIFACT_DIR = Path("./onnx_models")
+ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+
+WELFARE_ONNX_PATH = ARTIFACT_DIR / "welfare_eligibility_v1.onnx"
+HOUSING_ONNX_PATH = ARTIFACT_DIR / "real_estate_prequal_v1.onnx"
+
+# ==============================================================================
+# 1. FEATURE DEFINITIONS & SYNTHETIC SOVEREIGN DATASET GENERATOR
+# ==============================================================================
+
+WELFARE_FEATURES = [
+    "monthly_income_ngn",
+    "household_size",
+    "dependents_count",
+    "is_smallholder_farmer",
+    "is_msme_artisan",
+    "lga_climate_shock_index",   # 0.0 (normal) to 1.0 (severe flood/drought anomaly)
+    "regional_cpi_multiplier",   # Cost-of-living index normalized across states
+]
+
+HOUSING_FEATURES = [
+    "monthly_income_ngn",
+    "nhf_months_contributed",    # National Housing Fund (FMBN) contribution streak
+    "property_price_ngn",
+    "debt_to_income_ratio",      # Projected monthly mortgage / monthly income
+    "equity_downpayment_ratio",  # Available savings / required downpayment
+    "title_verified_flag",       # 1.0 if AGIS / State Land Registry C-of-O verified, else 0.0
+]
+
+def generate_synthetic_welfare_data(n_samples: int = 8000, seed: int = 42) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    income = rng.lognormal(mean=10.8, sigma=0.75, size=n_samples).clip(15000, 800000)
+    hh_size = rng.integers(1, 10, size=n_samples)
+    dependents = np.minimum(hh_size - 1, rng.integers(0, 7, size=n_samples))
+    is_farmer = rng.binomial(1, 0.38, size=n_samples)
+    is_artisan = rng.binomial(1, 0.27, size=n_samples)
+    climate_shock = rng.beta(2.0, 5.0, size=n_samples)
+    cpi_mult = rng.uniform(0.95, 1.35, size=n_samples)
+
+    # Underlying policy eligibility signal (vulnerable households, farmers in climate-stressed LGAs)
+    income_per_capita = income / (hh_size + 1)
+    logit = (
+        2.8
+        - 0.00008 * income_per_capita
+        + 0.25 * dependents
+        + 0.95 * is_farmer
+        + 0.55 * is_artisan
+        + 2.10 * climate_shock
+        + 0.80 * (cpi_mult - 1.0)
+        + rng.normal(0, 0.35, size=n_samples)
+    )
+    prob = 1 / (1 + np.exp(-logit))
+    eligible = (prob >= 0.55).astype(int)
+
+    return pd.DataFrame({
+        "monthly_income_ngn": income,
+        "household_size": hh_size,
+        "dependents_count": dependents,
+        "is_smallholder_farmer": is_farmer,
+        "is_msme_artisan": is_artisan,
+        "lga_climate_shock_index": climate_shock,
+        "regional_cpi_multiplier": cpi_mult,
+        "eligible": eligible,
+    })
+
+def generate_synthetic_housing_data(n_samples: int = 8000, seed: int = 99) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    income = rng.lognormal(mean=12.1, sigma=0.65, size=n_samples).clip(50000, 2500000)
+    nhf_months = rng.integers(0, 48, size=n_samples)
+    prop_price = rng.uniform(4_500_000, 35_000_000, size=n_samples)
+
+    # FMBN NHF 6% annual rate over 20 years (~0.007164 monthly factor)
+    monthly_repayment = (prop_price * 0.90) * 0.007164
+    dti_ratio = (monthly_repayment / income).clip(0.05, 1.5)
+    equity_ratio = rng.uniform(0.2, 1.6, size=n_samples)
+    title_verified = rng.binomial(1, 0.88, size=n_samples)
+
+    # Hard regulatory rules: C-of-O title must be verified, NHF >= 6 months, DTI <= 33.3%
+    qualified = (
+        (title_verified == 1)
+        & (nhf_months >= 6)
+        & (dti_ratio <= 0.333)
+        & (equity_ratio >= 0.85)
+    ).astype(int)
+
+    return pd.DataFrame({
+        "monthly_income_ngn": income,
+        "nhf_months_contributed": nhf_months,
+        "property_price_ngn": prop_price,
+        "debt_to_income_ratio": dti_ratio,
+        "equity_downpayment_ratio": equity_ratio,
+        "title_verified_flag": title_verified,
+        "qualified": qualified,
+    })
+
+# ==============================================================================
+# 2. LIGHTGBM TRAINING WITH MONOTONIC CONSTRAINTS & ONNX EXPORT
+# ==============================================================================
+
+def train_and_export_models() -> None:
+    print("1. Training Welfare & Social Investment LightGBM Model...")
+    df_wel = generate_synthetic_welfare_data()
+    Xw_train, Xw_test, yw_train, yw_test = train_test_split(
+        df_wel[WELFARE_FEATURES], df_wel["eligible"], test_size=0.2, random_state=42
+    )
+
+    # Monotonic constraints:
+    # Higher income (-1) strictly lowers vulnerability score;
+    # Larger household (+1), dependents (+1), farmer (+1), climate shock (+1) strictly increase priority.
+    welfare_clf = lgb.LGBMClassifier(
+        n_estimators=120,
+        learning_rate=0.06,
+        num_leaves=31,
+        monotone_constraints=[-1, 1, 1, 1, 1, 1, 1],
+        random_state=42,
+        verbose=-1,
+    )
+    welfare_clf.fit(Xw_train, yw_train)
+    wel_auc = roc_auc_score(yw_test, welfare_clf.predict_proba(Xw_test)[:, 1])
+    print(f"   -> Welfare Validation ROC-AUC: {wel_auc:.4f}")
+
+    # Export Welfare model to ONNX
+    wel_onnx = onnxmltools.convert_lightgbm(
+        welfare_clf,
+        initial_types=[("input", FloatTensorType([None, len(WELFARE_FEATURES)]))],
+        target_opset=15,
+    )
+    onnxmltools.utils.save_model(wel_onnx, str(WELFARE_ONNX_PATH))
+    print(f"   -> Exported ONNX artifact: {WELFARE_ONNX_PATH}")
+
+    print("\n2. Training Real Estate & FMBN Mortgage Pre-Qualification Model...")
+    df_hou = generate_synthetic_housing_data()
+    Xh_train, Xh_test, yh_train, yh_test = train_test_split(
+        df_hou[HOUSING_FEATURES], df_hou["qualified"], test_size=0.2, random_state=42
+    )
+
+    # Monotonic constraints:
+    # Higher income (+1), NHF streak (+1), equity (+1), verified title (+1) increase approval;
+    # Higher property price (-1) and higher Debt-to-Income (-1) decrease approval.
+    housing_clf = lgb.LGBMClassifier(
+        n_estimators=120,
+        learning_rate=0.06,
+        num_leaves=31,
+        monotone_constraints=[1, 1, -1, -1, 1, 1],
+        random_state=42,
+        verbose=-1,
+    )
+    housing_clf.fit(Xh_train, yh_train)
+    hou_auc = roc_auc_score(yh_test, housing_clf.predict_proba(Xh_test)[:, 1])
+    print(f"   -> Real Estate Validation ROC-AUC: {hou_auc:.4f}")
+
+    # Export Housing model to ONNX
+    hou_onnx = onnxmltools.convert_lightgbm(
+        housing_clf,
+        initial_types=[("input", FloatTensorType([None, len(HOUSING_FEATURES)]))],
+        target_opset=15,
+    )
+    onnxmltools.utils.save_model(hou_onnx, str(HOUSING_ONNX_PATH))
+    print(f"   -> Exported ONNX artifact: {HOUSING_ONNX_PATH}")
+
+# ==============================================================================
+# 3. REAL-TIME ONNX INFERENCE & EXPLAINABILITY ENGINE
+# ==============================================================================
+
+class SovereignONNXPredictor:
+    """Sub-10ms ONNX Runtime inference engine for FastAPI microservice integration."""
+
+    def __init__(self, welfare_onnx: Path, housing_onnx: Path):
+        self.welfare_sess = ort.InferenceSession(str(welfare_onnx), providers=["CPUExecutionProvider"])
+        self.housing_sess = ort.InferenceSession(str(housing_onnx), providers=["CPUExecutionProvider"])
+
+    def score_welfare(self, citizen: Dict[str, Any]) -> Dict[str, Any]:
+        vec = np.array([[float(citizen[f]) for f in WELFARE_FEATURES]], dtype=np.float32)
+        outputs = self.welfare_sess.run(None, {"input": vec})
+        # LightGBM ONNX outputs: [predicted_labels, list_of_prob_dicts]
+        prob_eligible = float(outputs[1][0][1])
+
+        reasons: List[str] = []
+        if citizen["is_smallholder_farmer"] == 1:
+            reasons.append("Verified smallholder farmer eligible for FMARD agricultural input subsidy")
+        if citizen["lga_climate_shock_index"] >= 0.45:
+            reasons.append("LGA flagged for recent rainfall/drought anomaly priority relief")
+        if citizen["monthly_income_ngn"] <= 75000 and citizen["dependents_count"] >= 2:
+            reasons.append("Household income-to-dependent ratio qualifies for NSIP Conditional Cash Transfer")
+
+        return {
+            "domain": "WELFARE",
+            "eligible": prob_eligible >= 0.55,
+            "match_probability": round(prob_eligible, 4),
+            "explainability_reasons": reasons or ["Standard household demographic assessment"],
+        }
+
+    def score_real_estate(self, applicant: Dict[str, Any]) -> Dict[str, Any]:
+        if applicant["title_verified_flag"] < 1.0:
+            return {
+                "domain": "REAL_ESTATE",
+                "qualified": False,
+                "approval_probability": 0.0,
+                "explainability_reasons": [
+                    "BLOCKED: Property lacks verified C-of-O or Governor's Consent in State Land Registry."
+                ],
+            }
+
+        vec = np.array([[float(applicant[f]) for f in HOUSING_FEATURES]], dtype=np.float32)
+        outputs = self.housing_sess.run(None, {"input": vec})
+        prob_qual = float(outputs[1][0][1])
+
+        monthly_repayment = (applicant["property_price_ngn"] * 0.90) * 0.007164
+        reasons = [
+            f"Land title verified in State Registry",
+            f"NHF contribution streak: {int(applicant['nhf_months_contributed'])} months",
+            f"Estimated FMBN 6% monthly repayment: ₦{monthly_repayment:,.0f} ({applicant['debt_to_income_ratio']*100:.1f}% of income)",
+        ]
+
+        return {
+            "domain": "REAL_ESTATE",
+            "qualified": prob_qual >= 0.60,
+            "approval_probability": round(prob_qual, 4),
+            "estimated_monthly_repayment_ngn": round(monthly_repayment, 2),

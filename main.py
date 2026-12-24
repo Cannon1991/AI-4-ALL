@@ -577,3 +577,181 @@ components:
               example: "Abeg check if I qualify for federal grant or book train go Ibadan"
         timestamp:
           type: string
+import os
+import json
+import uuid
+import random
+import hashlib
+from contextlib import asynccontextmanager
+from typing import Dict, Any, Optional
+import redis.asyncio as redis
+import asyncpg
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://naija_admin:sovereign_pass_2026@localhost:5432/naijaassist_db")
+NIN_HASH_SALT = os.getenv("NIN_HASH_SALT", "dev_salt")
+
+SESSION_TTL_SEC = 1800   # 30 minutes session persistence
+ACTION_TTL_SEC = 600     # 10 minutes to approve pending OTP action
+
+redis_client: Optional[redis.Redis] = None
+pg_pool: Optional[asyncpg.Pool] = None
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global redis_client, pg_pool
+    redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+    pg_pool = await asyncpg.create_pool(DATABASE_URL, min_size=2, max_size=10)
+    yield
+    await redis_client.close()
+    await pg_pool.close()
+
+app = FastAPI(title="NaijaAssist Persistent Sovereign Gateway", lifespan=lifespan)
+
+# Simulated NIMC Registry
+MOCK_NIMC = {
+    "12345678901": {"full_name": "Amina Yusuf", "state": "Kano", "phone": "+2348030000000"},
+    "98765432109": {"full_name": "Chinedu Okafor", "state": "Lagos", "phone": "+2348021112222"},
+}
+
+def hash_nin(nin: str) -> str:
+    return hashlib.sha256(f"{NIN_HASH_SALT}:{nin}".encode()).hexdigest()
+
+class EventIn(BaseModel):
+    channel: str = Field(..., example="whatsapp")
+    provider: str = Field(..., example="mtn")
+    user_msisdn: str = Field(..., example="+2348030000000")
+    text: str = Field(..., example="Book train go Ibadan")
+
+class KYCIn(BaseModel):
+    user_msisdn: str = Field(..., example="+2348030000000")
+    nin: str = Field(..., min_length=11, max_length=11, example="12345678901")
+
+class ApproveIn(BaseModel):
+    user_msisdn: str = Field(..., example="+2348030000000")
+    action_id: str
+    otp_code: str
+    approved: bool = True
+
+@app.get("/health")
+async def health_check():
+    await redis_client.ping()
+    async with pg_pool.acquire() as conn:
+        await conn.fetchval("SELECT 1")
+    return {"status": "healthy", "redis": "connected", "postgres": "connected"}
+
+@app.post("/v1/orchestrator/events")
+async def handle_event(event: EventIn):
+    sess_key = f"session:{event.user_msisdn}"
+    raw_sess = await redis_client.get(sess_key)
+
+    if raw_sess:
+        session = json.loads(raw_sess)
+    else:
+        session = {
+            "session_id": f"sess_{uuid.uuid4().hex[:8]}",
+            "user_msisdn": event.user_msisdn,
+            "channel": event.channel,
+            "provider": event.provider,
+            "kyc_verified": False,
+            "nin": None,
+        }
+
+    # Create a persistent pending action in Redis
+    act_id = f"act_{uuid.uuid4().hex[:6]}"
+    is_train = "train" in event.text.lower() or "ibadan" in event.text.lower()
+    action_payload = {
+        "action_id": act_id,
+        "user_msisdn": event.user_msisdn,
+        "type": "NRC_TICKET_BOOKING" if is_train else "WELFARE_GRANT_APPLICATION",
+        "summary": "Lagos -> Ibadan Standard Train (₦3,600)" if is_train else "FGN Agricultural Input Grant (₦150,000)",
+    }
+
+    await redis_client.setex(f"action:{act_id}", ACTION_TTL_SEC, json.dumps(action_payload))
+    await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    return {
+        "session_id": session["session_id"],
+        "pending_action_id": act_id,
+        "action_summary": action_payload["summary"],
+        "message": f"Action queued ({act_id}). Verify NIN via /v1/auth/kyc/initiate and approve via /v1/actions/approve.",
+    }
+
+@app.post("/v1/auth/kyc/initiate")
+async def initiate_kyc(req: KYCIn):
+    sess_key = f"session:{req.user_msisdn}"
+    raw_sess = await redis_client.get(sess_key)
+    if not raw_sess:
+        raise HTTPException(status_code=404, detail="Active session not found")
+
+    citizen = MOCK_NIMC.get(req.nin)
+    if not citizen:
+        raise HTTPException(status_code=404, detail="NIN not found in NIMC registry")
+
+    otp = str(random.randint(100000, 999999))
+    session = json.loads(raw_sess)
+    session["nin"] = req.nin
+    session["pending_otp"] = otp
+    await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    return {
+        "status": "OTP_SENT",
+        "citizen_name": citizen["full_name"],
+        "demo_otp": otp,
+    }
+
+@app.post("/v1/actions/approve")
+async def approve_action(req: ApproveIn):
+    sess_key = f"session:{req.user_msisdn}"
+    act_key = f"action:{req.action_id}"
+
+    raw_sess, raw_act = await redis_client.get(sess_key), await redis_client.get(act_key)
+    if not raw_sess or not raw_act:
+        raise HTTPException(status_code=404, detail="Session or pending action expired/not found")
+
+    session = json.loads(raw_sess)
+    action = json.loads(raw_act)
+
+    if not session.get("kyc_verified"):
+        if req.otp_code != session.get("pending_otp"):
+            raise HTTPException(status_code=401, detail="Invalid OTP code")
+        session["kyc_verified"] = True
+        session["pending_otp"] = None
+        await redis_client.setex(sess_key, SESSION_TTL_SEC, json.dumps(session))
+
+    # Delete pending action from Redis once processed
+    await redis_client.delete(act_key)
+
+    if not req.approved:
+        return {"status": "CANCELLED", "action_id": req.action_id}
+
+    receipt_ref = f"FGN-{uuid.uuid4().hex[:8].upper()}"
+    citizen_token = hash_nin(session["nin"])
+    masked_phone = f"{req.user_msisdn[:7]}****{req.user_msisdn[-2:]}"
+
+    # Write immutable audit record to PostgreSQL
+    async with pg_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO citizen_action_audit
+            (action_id, citizen_token, msisdn_masked, channel, telco_provider, action_type, payload, agency_receipt_ref)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+            """,
+            req.action_id,
+            citizen_token,
+            masked_phone,
+            session["channel"],
+            session["provider"],
+            action["type"],
+            json.dumps(action),
+            receipt_ref,
+        )
+
+    return {
+        "status": "EXECUTED_AND_AUDITED",
+        "receipt_ref": receipt_ref,
+        "action": action["summary"],
+        "persisted_in": "PostgreSQL (citizen_action_audit)",
+    }

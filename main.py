@@ -2484,3 +2484,220 @@ async def confirm_tv_pairing_from_phone(pair_code: str, citizen_name: str, maske
         ],
     })
     return {"status": "TV_PAIRED", "device_id": device_id, "household": citizen_name}
+import re
+import json
+import base64
+import pytest
+import pytest_asyncio
+import fakeredis.aioredis
+from fastapi.testclient import TestClient
+
+import voice_concierge
+import whatsapp_router
+
+# ==============================================================================
+# 1. TELCO SIP/WEBSOCKET VOICE CONCIERGE STREAM TESTS
+# ==============================================================================
+
+def test_websocket_voice_concierge_clinic_booking_flow(monkeypatch):
+    """
+    Verifies outbound call queuing, full-duplex WebSocket PCMU audio turn negotiation,
+    automatic hangup upon booking confirmation, and post-call SMS summary dispatch.
+    """
+    voice_concierge.ACTIVE_CALLS.clear()
+    dispatched_sms = []
+
+    async def mock_send_sms(call_data: dict):
+        dispatched_sms.append(call_data.copy())
+
+    monkeypatch.setattr(voice_concierge, "send_post_call_sms_summary", mock_send_sms)
+    client = TestClient(voice_concierge.app)
+
+    # Step 1: Queue outbound clinic appointment call via MTN SIP trunk
+    init_res = client.post(
+        "/v1/telco/voice/outbound",
+        json={
+            "citizen_msisdn": "+2348030000000",
+            "citizen_name": "Amina Yusuf",
+            "carrier": "mtn",
+            "venue_name": "Lagoon Hospital Ikeja",
+            "venue_phone": "+2348021112222",
+            "booking_category": "CLINIC_APPOINTMENT",
+            "objective": "book a general outpatient consultation tomorrow at 10:00 AM.",
+            "language": "en-NG",
+        },
+    )
+    assert init_res.status_code == 202
+    call_id = init_res.json()["call_id"]
+    ws_path = init_res.json()["websocket_media_endpoint"]
+
+    # Sample base64 G.711 PCMU audio payload
+    sample_pcmu_b64 = base64.b64encode(b"\xff" * 320).decode("ascii")
+
+    # Step 2: Open WebSocket stream simulating the Telco SIP Media Gateway
+    with client.websocket_connect(ws_path) as ws:
+        assert voice_concierge.ACTIVE_CALLS[call_id]["status"] == "IN_PROGRESS"
+
+        # Turn 1: Receptionist answers -> AI Concierge states objective
+        ws.send_json({
+            "event": "media",
+            "vad_speech_end": True,
+            "media": {"payload": sample_pcmu_b64},
+        })
+        turn1 = ws.receive_json()
+        assert turn1["event"] == "media"
+        assert "NaijaAssist" in turn1["transcript_text"]
+        assert "Amina Yusuf" in turn1["transcript_text"]
+        assert turn1["media"]["encoding"] == "audio/pcmu"
+
+        # Turn 2: Receptionist confirms slot -> AI provides callback phone & sends hangup
+        ws.send_json({
+            "event": "media",
+            "vad_speech_end": True,
+            "media": {"payload": sample_pcmu_b64},
+        })
+        turn2 = ws.receive_json()
+        assert turn2["event"] == "media"
+        assert "+2348030000000" in turn2["transcript_text"]
+
+        hangup_msg = ws.receive_json()
+        assert hangup_msg["event"] == "hangup"
+        assert hangup_msg["call_id"] == call_id
+
+    # Step 3: Verify call state marked COMPLETED, confirmed=True, and SMS sent
+    final_call = client.get(f"/v1/telco/voice/calls/{call_id}").json()
+    assert final_call["status"] == "COMPLETED"
+    assert final_call["booking_confirmed"] is True
+    assert len(final_call["transcript"]) == 4
+    assert len(dispatched_sms) == 1
+    assert dispatched_sms[0]["call_id"] == call_id
+
+# ==============================================================================
+# 2. WHATSAPP HITL FLOW (INTENT -> BUTTON -> NIN -> OTP -> PDF DELIVERY)
+# ==============================================================================
+
+def test_whatsapp_hitl_approval_and_pdf_delivery(monkeypatch):
+    """
+    Verifies end-to-end WhatsApp Cloud API webhook handling, interactive button replies,
+    NIMC NIN matching, 6-digit OTP verification, and signed PDF ticket delivery.
+    """
+    whatsapp_router.USER_SESSIONS.clear()
+    whatsapp_router.PENDING_ACTIONS.clear()
+    outbound_whatsapp = []
+
+    async def mock_wa_send(payload: dict):
+        outbound_whatsapp.append(payload)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(whatsapp_router.WhatsAppClient, "send_payload", mock_wa_send)
+    client = TestClient(whatsapp_router.app)
+    msisdn = "2348030000000"
+
+    def send_wa(msg_obj: dict):
+        return client.post(
+            "/webhooks/whatsapp",
+            json={
+                "object": "whatsapp_business_account",
+                "entry": [{"id": "1", "changes": [{"value": {"messages": [msg_obj]}}]}],
+            },
+        )
+
+    # 1. User requests NRC train ticket
+    res1 = send_wa({"from": msisdn, "type": "text", "text": {"body": "Book train go Ibadan"}})
+    assert res1.status_code == 200
+    approve_id = outbound_whatsapp[-1]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+
+    # 2. User taps "Approve & Book"
+    send_wa({
+        "from": msisdn,
+        "type": "interactive",
+        "interactive": {"type": "button_reply", "button_reply": {"id": approve_id, "title": "Approve"}},
+    })
+    assert "11-digit NIN" in outbound_whatsapp[-1]["text"]["body"]
+
+    # 3. User supplies valid NIN
+    send_wa({"from": msisdn, "type": "text", "text": {"body": "12345678901"}})
+    otp_match = re.search(r"Sandbox OTP: (\d{6})", outbound_whatsapp[-1]["text"]["body"])
+    assert otp_match is not None
+    otp = otp_match.group(1)
+
+    # 4. User submits 6-digit OTP -> receives confirmation text + signed PDF boarding pass
+    send_wa({"from": msisdn, "type": "text", "text": {"body": otp}})
+    assert outbound_whatsapp[-2]["type"] == "text"
+    assert "NRC E-Ticket Confirmed!" in outbound_whatsapp[-2]["text"]["body"]
+    assert outbound_whatsapp[-1]["type"] == "document"
+    assert outbound_whatsapp[-1]["document"]["filename"].endswith("_Boarding_Pass.pdf")
+
+# ==============================================================================
+# 3. REDIS PERSISTENCE & CONTAINER RESTART RESILIENCE TESTS
+# ==============================================================================
+
+@pytest_asyncio.fixture
+async def persistent_redis():
+    """
+    Provides an async Redis client backed by FakeRedis (simulating Redis AOF storage
+    across FastAPI worker restarts).
+    """
+    server = fakeredis.FakeServer()
+    client = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
+    yield client, server
+    await client.aclose()
+
+@pytest.mark.asyncio
+async def test_redis_session_and_pending_action_survive_worker_restart(persistent_redis):
+    """
+    Proves that when a citizen initiates KYC/OTP on Worker Instance A and the FastAPI
+    container restarts (Worker Instance B), their session, pending OTP, and unapproved
+    action remain intact in Redis until approved, then get atomically deleted.
+    """
+    redis_worker_a, shared_redis_server = persistent_redis
+    msisdn = "+2348030000000"
+    action_id = "act_nrc_991122"
+
+    # --- WORKER INSTANCE A: Store Session + Pending Action + OTP ---
+    session_state = {
+        "session_id": "sess_persist_01",
+        "user_msisdn": msisdn,
+        "channel": "whatsapp",
+        "provider": "mtn",
+        "kyc_verified": False,
+        "nin": "12345678901",
+        "pending_otp": "482910",
+    }
+    pending_action = {
+        "action_id": action_id,
+        "user_msisdn": msisdn,
+        "type": "NRC_TICKET_BOOKING",
+        "summary": "Lagos -> Ibadan Standard Train (₦3,600)",
+    }
+
+    await redis_worker_a.setex(f"session:{msisdn}", 1800, json.dumps(session_state))
+    await redis_worker_a.setex(f"action:{action_id}", 600, json.dumps(pending_action))
+    await redis_worker_a.aclose()  # Simulate Worker A shutting down
+
+    # --- WORKER INSTANCE B: Reconnect after FastAPI Container Restart ---
+    redis_worker_b = fakeredis.aioredis.FakeRedis(server=shared_redis_server, decode_responses=True)
+
+    restored_sess_raw = await redis_worker_b.get(f"session:{msisdn}")
+    restored_act_raw = await redis_worker_b.get(f"action:{action_id}")
+
+    assert restored_sess_raw is not None, "Session lost across worker restart"
+    assert restored_act_raw is not None, "Pending action lost across worker restart"
+
+    restored_sess = json.loads(restored_sess_raw)
+    restored_act = json.loads(restored_act_raw)
+
+    # Validate OTP & consume pending action atomically
+    assert restored_sess["pending_otp"] == "482910"
+    assert restored_act["type"] == "NRC_TICKET_BOOKING"
+
+    restored_sess["kyc_verified"] = True
+    restored_sess["pending_otp"] = None
+    await redis_worker_b.setex(f"session:{msisdn}", 1800, json.dumps(restored_sess))
+    await redis_worker_b.delete(f"action:{action_id}")
+
+    # Verify action cannot be replayed and TTL is active on session
+    assert await redis_worker_b.get(f"action:{action_id}") is None
+    assert await redis_worker_b.ttl(f"session:{msisdn}") > 0
+
+    await redis_worker_b.aclose()

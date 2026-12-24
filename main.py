@@ -2016,3 +2016,131 @@ async def test_invalid_otp_blocks_approval_and_db_write(api_client, db_conn):
       - gateway
     networks:
       - sovereign_net
+version: "3.9"
+
+services:
+  # 1. ONE-SHOT / BATCH LIGHTGBM -> ONNX MODEL TRAINER
+  ml_trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    container_name: naijaassist_ml_trainer
+    command: ["python", "ml/train_export.py"]
+    environment:
+      - ONNX_OUTPUT_DIR=/models
+      - DATABASE_URL=postgresql://naija_admin:sovereign_gbb_2026@postgres:5432/naijaassist_db
+    volumes:
+      - onnx_artifacts:/models
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sovereign_net
+
+  # 2. REAL-TIME ONNX INFERENCE & EXPLAINABILITY MICROSERVICE
+  ml_inference:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    container_name: naijaassist_ml_inference
+    restart: unless-stopped
+    command: ["uvicorn", "ml.inference_server:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "2"]
+    environment:
+      - ONNX_MODEL_DIR=/models
+    volumes:
+      - onnx_artifacts:/models:ro
+    depends_on:
+      ml_trainer:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - sovereign_net
+
+  # 3. SOVEREIGN FASTAPI ORCHESTRATOR GATEWAY
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    container_name: naijaassist_gateway
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://naija_admin:sovereign_gbb_2026@postgres:5432/naijaassist_db
+      - ML_INFERENCE_URL=http://ml_inference:8001
+      - NIN_HASH_SALT=fgn_gbb_sovereign_hsm_salt_2026
+      - WHATSAPP_VERIFY_TOKEN=naijaassist_verify_2026
+      - WHATSAPP_ACCESS_TOKEN=sandbox_token
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      ml_inference:
+        condition: service_healthy
+    networks:
+      - sovereign_net
+
+  # 4. NGINX mTLS & RATE-LIMITING EDGE PROXY
+  nginx_proxy:
+    image: nginx:1.27-alpine
+    container_name: naijaassist_nginx
+    restart: unless-stopped
+    ports:
+      - "443:443"     # WhatsApp Cloud API & Broadcast TV Ingress
+      - "8443:8443"   # MTN, Airtel & Glo mTLS Ingress
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - gateway
+    networks:
+      - sovereign_net
+
+  # 5. PERSISTENT REDIS SESSION & PENDING APPROVAL STORE
+  redis:
+    image: redis:7-alpine
+    container_name: naijaassist_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - sovereign_net
+
+  # 6. SOVEREIGN POSTGRESQL + POSTGIS FEATURE STORE & AUDIT LEDGER
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: naijaassist_postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=naija_admin
+      - POSTGRES_PASSWORD=sovereign_gbb_2026
+      - POSTGRES_DB=naijaassist_db
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U naija_admin -d naijaassist_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sovereign_net
+
+volumes:
+  onnx_artifacts:
+  redis_data:
+  pg_data:
+
+networks:
+  sovereign_net:
+    driver: bridge

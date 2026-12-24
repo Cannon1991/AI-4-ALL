@@ -2144,3 +2144,121 @@ volumes:
 networks:
   sovereign_net:
     driver: bridge
+import os
+from pathlib import Path
+from contextlib import asynccontextmanager
+from typing import Dict, Any, List, Optional
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+MODEL_DIR = Path(os.getenv("ONNX_MODEL_DIR", "/models"))
+WELFARE_MODEL = MODEL_DIR / "welfare_eligibility_v1.onnx"
+HOUSING_MODEL = MODEL_DIR / "real_estate_prequal_v1.onnx"
+
+sessions: Dict[str, Optional[ort.InferenceSession]] = {"welfare": None, "housing": None}
+
+def load_onnx_sessions() -> None:
+    if WELFARE_MODEL.exists():
+        sessions["welfare"] = ort.InferenceSession(str(WELFARE_MODEL), providers=["CPUExecutionProvider"])
+    if HOUSING_MODEL.exists():
+        sessions["housing"] = ort.InferenceSession(str(HOUSING_MODEL), providers=["CPUExecutionProvider"])
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    load_onnx_sessions()
+    yield
+
+app = FastAPI(title="NaijaAssist Sovereign ONNX Inference Service", lifespan=lifespan)
+
+class WelfareScoreRequest(BaseModel):
+    monthly_income_ngn: float
+    household_size: int
+    dependents_count: int
+    is_smallholder_farmer: int
+    is_msme_artisan: int
+    lga_climate_shock_index: float
+    regional_cpi_multiplier: float
+
+class HousingScoreRequest(BaseModel):
+    monthly_income_ngn: float
+    nhf_months_contributed: int
+    property_price_ngn: float
+    debt_to_income_ratio: float
+    equity_downpayment_ratio: float
+    title_verified_flag: float
+
+@app.get("/health")
+def health():
+    if not sessions["welfare"] or not sessions["housing"]:
+        raise HTTPException(status_code=503, detail="ONNX models not yet loaded")
+    return {"status": "healthy", "models_loaded": ["welfare_eligibility_v1", "real_estate_prequal_v1"]}
+
+@app.post("/reload")
+def reload_models():
+    """Allows hot-reloading newly trained ONNX artifacts without dropping traffic."""
+    load_onnx_sessions()
+    return {"status": "reloaded"}
+
+@app.post("/score/welfare")
+def score_welfare(req: WelfareScoreRequest):
+    vec = np.array([[
+        req.monthly_income_ngn,
+        req.household_size,
+        req.dependents_count,
+        req.is_smallholder_farmer,
+        req.is_msme_artisan,
+        req.lga_climate_shock_index,
+        req.regional_cpi_multiplier,
+    ]], dtype=np.float32)
+
+    prob = float(sessions["welfare"].run(None, {"input": vec})[1][0][1])
+    reasons: List[str] = []
+    if req.is_smallholder_farmer == 1:
+        reasons.append("Verified smallholder farmer eligible for FMARD input subsidy")
+    if req.lga_climate_shock_index >= 0.45:
+        reasons.append("LGA flagged for rainfall/drought anomaly priority relief")
+    if req.monthly_income_ngn <= 75000 and req.dependents_count >= 2:
+        reasons.append("Household income-to-dependent ratio qualifies for NSIP Cash Transfer")
+
+    return {
+        "domain": "WELFARE",
+        "eligible": prob >= 0.55,
+        "match_probability": round(prob, 4),
+        "explainability_reasons": reasons or ["Standard household demographic assessment"],
+    }
+
+@app.post("/score/real-estate")
+def score_real_estate(req: HousingScoreRequest):
+    if req.title_verified_flag < 1.0:
+        return {
+            "domain": "REAL_ESTATE",
+            "qualified": False,
+            "approval_probability": 0.0,
+            "explainability_reasons": ["BLOCKED: Property lacks verified C-of-O title in State Registry."],
+        }
+
+    vec = np.array([[
+        req.monthly_income_ngn,
+        req.nhf_months_contributed,
+        req.property_price_ngn,
+        req.debt_to_income_ratio,
+        req.equity_downpayment_ratio,
+        req.title_verified_flag,
+    ]], dtype=np.float32)
+
+    prob = float(sessions["housing"].run(None, {"input": vec})[1][0][1])
+    monthly_repayment = (req.property_price_ngn * 0.90) * 0.007164
+
+    return {
+        "domain": "REAL_ESTATE",
+        "qualified": prob >= 0.60,
+        "approval_probability": round(prob, 4),
+        "estimated_monthly_repayment_ngn": round(monthly_repayment, 2),
+        "explainability_reasons": [
+            "Land title verified in State Land Registry",
+            f"NHF contribution streak: {req.nhf_months_contributed} months",
+            f"Estimated FMBN 6% monthly repayment: ₦{monthly_repayment:,.0f} ({req.debt_to_income_ratio*100:.1f}% DTI)",
+        ],
+    }

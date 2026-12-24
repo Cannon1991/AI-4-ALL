@@ -1461,3 +1461,72 @@ class SovereignONNXPredictor:
             "qualified": prob_qual >= 0.60,
             "approval_probability": round(prob_qual, 4),
             "estimated_monthly_repayment_ngn": round(monthly_repayment, 2),
+version: "3.9"
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: naijaassist_gateway
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://naija_admin:sovereign_gbb_2026@postgres:5432/naijaassist_db
+      - NIN_HASH_SALT=fgn_gbb_sovereign_hsm_salt_2026
+      - ONNX_MODEL_DIR=/srv/app/onnx_models
+      - WHATSAPP_VERIFY_TOKEN=naijaassist_verify_2026
+      - WHATSAPP_ACCESS_TOKEN=sandbox_token
+    volumes:
+      - ./onnx_models:/srv/app/onnx_models:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - sovereign_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: naijaassist_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - sovereign_net
+
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: naijaassist_postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=naija_admin
+      - POSTGRES_PASSWORD=sovereign_gbb_2026
+      - POSTGRES_DB=naijaassist_db
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U naija_admin -d naijaassist_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sovereign_net
+
+volumes:
+  redis_data:
+  pg_data:
+
+networks:
+  sovereign_net:
+    driver: bridge

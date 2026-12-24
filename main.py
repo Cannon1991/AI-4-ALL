@@ -2701,3 +2701,163 @@ async def test_redis_session_and_pending_action_survive_worker_restart(persisten
     assert await redis_worker_b.ttl(f"session:{msisdn}") > 0
 
     await redis_worker_b.aclose()
+import re
+import ipaddress
+import logging
+from typing import Dict, Tuple, Optional
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
+
+logger = logging.getLogger("naijaassist.security.mtls")
+
+# ==============================================================================
+# 1. APPROVED SOVEREIGN PARTNER CA ALLOWLIST (MTN, AIRTEL, GLO)
+# ==============================================================================
+
+# Maps verified (Common Name, Organization) pairs -> canonical carrier code
+APPROVED_TELCO_CERTIFICATES: Dict[Tuple[str, str], str] = {
+    ("MTN-NG-USSD-CORE", "MTN Nigeria Communications PLC"): "mtn",
+    ("MTN-NG-SIP-GW", "MTN Nigeria Communications PLC"): "mtn",
+    ("AIRTEL-NG-USSD-CORE", "Airtel Networks Limited"): "airtel",
+    ("AIRTEL-NG-SIP-GW", "Airtel Networks Limited"): "airtel",
+    ("GLO-NG-USSD-CORE", "Globacom Limited"): "glo",
+    ("GLO-NG-SIP-GW", "Globacom Limited"): "glo",
+}
+
+# Internal Docker / Galaxy Backbone private proxy subnets permitted to forward mTLS headers
+TRUSTED_PROXY_SUBNETS = [
+    ipaddress.ip_network("127.0.0.1/32"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+]
+
+def is_trusted_proxy(client_ip: Optional[str]) -> bool:
+    if not client_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip)
+        return any(addr in net for net in TRUSTED_PROXY_SUBNETS)
+    except ValueError:
+        return False
+
+def parse_x509_dn(dn_header: str) -> Dict[str, str]:
+    """
+    Parses RFC 2253 or OpenSSL slash-delimited Distinguished Name strings:
+    e.g., "CN=MTN-NG-USSD-CORE,O=MTN Nigeria Communications PLC,L=Lagos,ST=Lagos,C=NG"
+    or    "/C=NG/ST=Lagos/L=Lagos/O=MTN Nigeria Communications PLC/CN=MTN-NG-USSD-CORE"
+    """
+    fields: Dict[str, str] = {}
+    if dn_header.startswith("/"):
+        parts = [p for p in dn_header.split("/") if "=" in p]
+    else:
+        # Split on unescaped commas
+        parts = [p.strip() for p in re.split(r"(?<!\\),", dn_header) if "=" in p]
+
+    for part in parts:
+        key, val = part.split("=", 1)
+        fields[key.strip().upper()] = val.strip()
+    return fields
+
+# ==============================================================================
+# 2. TELCO mTLS VERIFICATION MIDDLEWARE
+# ==============================================================================
+
+class TelcoMTLSValidationMiddleware(BaseHTTPMiddleware):
+    """
+    Enforces carrier client-certificate allowlisting on all /v1/telco/* endpoints
+    using the X-Telco-Client-DN header injected by the NGINX mTLS edge proxy.
+    """
+
+    def __init__(self, app, protected_prefix: str = "/v1/telco/"):
+        super().__init__(app)
+        self.protected_prefix = protected_prefix
+
+    async def dispatch(self, request: Request, call_next):
+        if not request.url.path.startswith(self.protected_prefix):
+            return await call_next(request)
+
+        # 1. Verify the request arrived via our internal NGINX reverse proxy (anti-spoofing)
+        peer_ip = request.client.host if request.client else None
+        if not is_trusted_proxy(peer_ip):
+            logger.warning(f"Blocked direct external access to {request.url.path} from {peer_ip}")
+            return JSONResponse(
+                status_code=403,
+                content={"error_code": "UNTRUSTED_INGRESS", "message": "Direct access forbidden."},
+            )
+
+        # 2. Extract X-Telco-Client-DN and optional serial forwarded by NGINX
+        client_dn_raw = request.headers.get("X-Telco-Client-DN", "").strip()
+        cert_serial = request.headers.get("X-Telco-Cert-Serial", "UNKNOWN")
+
+        if not client_dn_raw or client_dn_raw.upper() == "(NONE)":
+            logger.warning(f"Missing X-Telco-Client-DN on {request.url.path}")
+            return JSONResponse(
+                status_code=401,
+                content={"error_code": "MISSING_MTLS_CERT", "message": "Carrier mTLS certificate required."},
+            )
+
+        # 3. Parse DN and validate against MTN, Airtel, and Glo allowlist
+        dn_fields = parse_x509_dn(client_dn_raw)
+        common_name = dn_fields.get("CN", "")
+        organization = dn_fields.get("O", "")
+
+        verified_carrier = APPROVED_TELCO_CERTIFICATES.get((common_name, organization))
+        if not verified_carrier:
+            logger.error(
+                f"Rejected unauthorized mTLS certificate: CN='{common_name}', O='{organization}', Serial='{cert_serial}'"
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error_code": "UNAUTHORIZED_CARRIER_CERT",
+                    "message": "Client certificate is not on the approved NCC/GBB telco allowlist.",
+                },
+            )
+
+        # 4. Attach verified carrier identity to request state for downstream handlers
+        request.state.verified_carrier = verified_carrier
+        request.state.telco_cert_serial = cert_serial
+
+        return await call_next(request)
+
+# ==============================================================================
+# 3. EXAMPLE FASTAPI INTEGRATION
+# ==============================================================================
+
+app = FastAPI(title="NaijaAssist Telco Gateway")
+app.add_middleware(TelcoMTLSValidationMiddleware)
+
+@app.post("/v1/telco/ussd/callback")
+async def ussd_callback(request: Request):
+    # Downstream routes read the cryptographically verified carrier directly from request.state
+    carrier = request.state.verified_carrier
+    return {
+        "status": "ACCEPTED",
+        "verified_carrier": carrier,
+        "cert_serial": request.state.telco_cert_serial,
+    }
+from fastapi.testclient import TestClient
+from telco_mtls_middleware import app
+
+client = TestClient(app)
+
+def test_allows_valid_mtn_certificate():
+    res = client.post(
+        "/v1/telco/ussd/callback",
+        headers={
+            "X-Telco-Client-DN": "CN=MTN-NG-USSD-CORE,O=MTN Nigeria Communications PLC,C=NG",
+            "X-Telco-Cert-Serial": "04A9F1",
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["verified_carrier"] == "mtn"
+
+def test_rejects_unapproved_certificate():
+    res = client.post(
+        "/v1/telco/ussd/callback",
+        headers={"X-Telco-Client-DN": "CN=ROGUE-GW,O=Unknown Telecom Ltd,C=NG"},
+    )
+    assert res.status_code == 403
+    assert res.json()["error_code"] == "UNAUTHORIZED_CARRIER_CERT"

@@ -7,3 +7,5 @@ export WHATSAPP_PHONE_NUMBER_ID="109876543210123"
 uvicorn whatsapp_router:app --reload --port 8000
 docker compose up --build -d
 curl http://localhost:8000/health
+pip install pytest httpx fastapi
+pytest -v

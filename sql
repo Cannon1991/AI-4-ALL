@@ -93,3 +93,63 @@ CREATE TABLE IF NOT EXISTS citizen_action_audit (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_citizen ON citizen_action_audit(citizen_token);
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+CREATE TABLE IF NOT EXISTS citizen_profiles (
+    citizen_token VARCHAR(64) PRIMARY KEY,
+    state_code VARCHAR(3) NOT NULL,
+    lga_code VARCHAR(10) NOT NULL,
+    geo_location GEOGRAPHY(Point, 4326),
+    household_size INT DEFAULT 1,
+    dependents_count INT DEFAULT 0,
+    estimated_monthly_income_ngn NUMERIC(12, 2),
+    nhf_months_contributed INT DEFAULT 0,
+    is_smallholder_farmer INT DEFAULT 0,
+    is_msme_artisan INT DEFAULT 0,
+    lga_climate_shock_index NUMERIC(4, 3) DEFAULT 0.150,
+    regional_cpi_multiplier NUMERIC(4, 3) DEFAULT 1.050,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS housing_listings (
+    property_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    estate_name VARCHAR(160) NOT NULL,
+    registry_title_ref VARCHAR(80) UNIQUE NOT NULL,
+    title_verified BOOLEAN DEFAULT TRUE,
+    state_code VARCHAR(3) NOT NULL,
+    coordinates GEOGRAPHY(Point, 4326),
+    unit_price_ngn NUMERIC(14, 2) NOT NULL,
+    units_available INT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ml_eligibility_predictions (
+    prediction_id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    citizen_token VARCHAR(64) NOT NULL,
+    domain VARCHAR(20) NOT NULL,
+    match_probability NUMERIC(5, 4) NOT NULL,
+    explainability_reasons JSONB NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS citizen_action_audit (
+    action_id VARCHAR(32) PRIMARY KEY,
+    citizen_token VARCHAR(64) NOT NULL,
+    msisdn_masked VARCHAR(20) NOT NULL,
+    channel VARCHAR(20) NOT NULL,
+    telco_provider VARCHAR(20) NOT NULL,
+    action_type VARCHAR(40) NOT NULL,
+    payload JSONB NOT NULL,
+    agency_receipt_ref VARCHAR(64) NOT NULL,
+    executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_housing_geo ON housing_listings USING GIST(coordinates);
+CREATE INDEX IF NOT EXISTS idx_audit_citizen ON citizen_action_audit(citizen_token);
+
+-- Seed sample verified Federal Housing Authority (FHA) listings
+INSERT INTO housing_listings (estate_name, registry_title_ref, title_verified, state_code, coordinates, unit_price_ngn, units_available)
+VALUES
+    ('FHA Renewed Hope Estate, Karsana (Abuja)', 'AGIS-COFO-99281', TRUE, 'FCT', ST_GeogFromText('SRID=4326;POINT(7.3586 9.1245)'), 12500000, 120),
+    ('FMBN Cooperative Housing Scheme, Epe (Lagos)', 'LASG-COFO-44102', TRUE, 'LOS', ST_GeogFromText('SRID=4326;POINT(3.9833 6.5833)'), 9800000, 85)
+ON CONFLICT (registry_title_ref) DO NOTHING;

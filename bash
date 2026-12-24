@@ -42,3 +42,5 @@ docker compose run --rm ml_trainer
 docker compose exec ml_inference python -c "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8001/reload', method='POST'))"
 pip install pytest pytest-asyncio httpx fastapi redis fakeredis
 pytest -v tests/test_unified_naijaassist_suite.py
+pip install streamlit httpx pandas
+streamlit run streamlit_app.py

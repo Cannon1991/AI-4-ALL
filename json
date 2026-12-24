@@ -83,3 +83,13 @@
     }
   ]
 }
+{
+  "jsonrpc": "2.0",
+  "method": "tv.getDailyBriefing",
+  "params": {
+    "device_id": "stb_freetv_992810",
+    "state_code": "LOS",
+    "language": "pcm"
+  },
+  "id": 101
+}

@@ -14,3 +14,5 @@ python ml_scoring_pipeline.py
 docker compose up --build -d
 curl http://localhost:8000/health
 pip install pytest pytest-asyncio httpx asyncpg
+docker compose up -d --build
+pytest -v tests/test_sovereign_integration.py

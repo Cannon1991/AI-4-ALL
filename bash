@@ -35,3 +35,6 @@ openssl req -newkey rsa:2048 -nodes -keyout mtn_client.key -out mtn_client.csr \
 openssl x509 -req -in mtn_client.csr -CA sovereign_partner_ca.crt -CAkey sovereign_partner_ca.key \
   -CAcreateserial -out mtn_client.crt -days 365
 curl -k https://localhost:8443/v1/telco/ussd/callback
+curl -k --cert nginx/certs/mtn_client.crt --key nginx/certs/mtn_client.key \
+  -X POST https://localhost:8443/v1/telco/ussd/callback \
+  -d "sessionId=123&serviceCode=*700#&phoneNumber=+2348030000000&text="

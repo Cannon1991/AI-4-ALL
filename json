@@ -93,3 +93,30 @@
   },
   "id": 101
 }
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "device_id": "stb_freetv_992810",
+    "state_code": "LOS",
+    "language": "pcm",
+    "is_household_paired": false,
+    "audio_briefing_stream": "https://naijaassist.gov.ng",
+    "cards": [
+      {
+        "card_id": "brief_los_01",
+        "category": "TRANSIT",
+        "title": "NRC Lagos–Ibadan Holiday Train Schedule",
+        "summary": "Morning train departs Mobolaji Johnson Station (Ebute Metta) at 08:00 AM. 42 Standard seats available.",
+        "badge": "₦3,600 Standard",
+        "remote_action": {
+          "key": "GREEN",
+          "label": "Book via Phone QR",
+          "intent": "BOOK_NRC_LOS_IB"
+        }
+      }
+    ],
+    "footer_ticker": "Dial *700# on MTN, Airtel, or Glo or scan QR with WhatsApp to apply for any benefit."
+  },
+  "error": null,
+  "id": 101
+}

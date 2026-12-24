@@ -34,3 +34,4 @@ openssl req -newkey rsa:2048 -nodes -keyout mtn_client.key -out mtn_client.csr \
   -subj "/C=NG/ST=Lagos/O=MTN Nigeria Communications PLC/CN=MTN-NG-USSD-CORE"
 openssl x509 -req -in mtn_client.csr -CA sovereign_partner_ca.crt -CAkey sovereign_partner_ca.key \
   -CAcreateserial -out mtn_client.crt -days 365
+curl -k https://localhost:8443/v1/telco/ussd/callback
